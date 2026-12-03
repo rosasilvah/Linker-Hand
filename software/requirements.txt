@@ -1,0 +1,19 @@
+# Core (manual control + 3D)
+PyQt5>=5.15
+python-can>=4.0
+pyserial>=3.5          # macOS: python-can slcan direct connection to the USB-CAN serial port
+PyYAML>=6.0
+numpy>=1.24
+pyqtgraph>=0.13
+PyOpenGL>=3.1
+
+# Hand tracking
+# Note: use the headless OpenCV build; the Qt plugins bundled with opencv-python / opencv-contrib-python
+#      conflict with PyQt5 and crash on startup with "Could not load the Qt platform plugin xcb"
+opencv-python-headless>=4.8
+mediapipe>=0.10
+
+# Optional backends
+# rtmlib            # RTMPose hand keypoints (lower noise)
+# onnxruntime       # CPU; use onnxruntime-gpu for GPU
+# ultralytics       # YOLO-pose; requires your own 21-point hand weights

@@ -1,0 +1,6 @@
+[submodule "software/third_party/linkerhand-python-sdk"]
+	path = software/third_party/linkerhand-python-sdk
+	url = https://github.com/linker-bot/linkerhand-python-sdk.git
+[submodule "software/third_party/linkerhand-urdf"]
+	path = software/third_party/linkerhand-urdf
+	url = https://github.com/linker-bot/linkerhand-urdf.git

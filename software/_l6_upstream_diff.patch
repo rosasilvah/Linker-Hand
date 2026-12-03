@@ -1,0 +1,123 @@
+diff --git a/LinkerHand/core/can/linker_hand_l6_can.py b/LinkerHand/core/can/linker_hand_l6_can.py
+index d5cca5d..3be4a77 100644
+--- a/LinkerHand/core/can/linker_hand_l6_can.py
++++ b/LinkerHand/core/can/linker_hand_l6_can.py
+@@ -21,6 +21,16 @@ class LinkerHandL6Can:
+         self.x33 = [0] * 6 # 温度
+         self.x35 = [0] * 6 # 关节错误码
+         self.x36 = [-1] * 6 # 电流
++        self.x03 = [-1] * 2 # torque limit, second group (0x09 reply)
++        self.x04 = [] # position, second group (if returned by firmware)
++        self.x06 = [] # speed, second group
++        self.last_frames = {} # frame_type -> (timestamp, [data]) raw frame monitor
++        self.speed_set = None   # last speed sent (firmware query returns 0, so only the sent value can be recorded)
++        self.torque_set = None
++        self.rx_count = 0
++        self.last_rx_time = 0.0
++        self.last_request_time = 0.0
++        self.last_latency_ms = -1.0
+         self.xb0,self.xb1,self.xb2,self.xb3,self.xb4,self.xb5 = [-1] * 5,[-1] * 5,[-1] * 5,[-1] * 5,[-1] * 5,[-1] * 5
+ 
+         self.thumb_matrix = np.full((12, 6), -1)
+@@ -142,21 +152,32 @@ class LinkerHandL6Can:
+             self.pressures = pressures[:6]
+ 
+     def set_torque(self, torque=[180] * 6):
+-        """Set L6 maximum torque limits."""
++        """Set L6 maximum torque limits.
++        Measured (2026-08): some L6 firmware only accepts 5+2 split frames (0x02 first 5 + 0x03 last 2) and rejects a single 6-value frame;
++        when accepted, the firmware echoes the written values. Both formats are sent to support both firmware variants."""
+         if len(torque) != 6:
+             raise ValueError("Torque list must have 6 elements.")
+             return
++        torque = [int(v) for v in torque]
++        self.torque_set = list(torque)
+         self.send_frame(0x02, torque)
++        t7 = torque + [torque[-1]]          # 5+2 = 7 values: the 7th repeats the last joint's value
++        self.send_frame(0x02, t7[:5])
++        self.send_frame(0x03, t7[5:])
+ 
+     def set_speed(self, speed=[180] * 6):
+-        """Set L6 speed."""
++        """Set L6 speed. Same as set_torque: sends both a single 6-value frame and 5+2 split frames (0x05 + 0x06)."""
+         if len(speed) != 6:
+             raise ValueError("Speed list must have 6 elements.")
+             return
+-        self.x05 = speed
++        speed = [int(v) for v in speed]
++        self.speed_set = list(speed)
++        s7 = speed + [speed[-1]]
+         for i in range(2):
+             time.sleep(0.001)
+             self.send_frame(0x05, speed)
++            self.send_frame(0x05, s7[:5])
++            self.send_frame(0x06, s7[5:])
+ 
+     ''' -------------------Pressure Sensors---------------------- '''
+     def get_normal_force(self):
+@@ -200,10 +221,22 @@ class LinkerHandL6Can:
+                     return
+             except:
+                 return
++            now = time.time()
++            self.rx_count += 1
++            self.last_rx_time = now
++            self.last_frames[frame_type] = (now, list(response_data))
++            if self.last_request_time and self.last_latency_ms < 0:
++                self.last_latency_ms = (now - self.last_request_time) * 1000.0
+             if frame_type == 0x01:   # 0x01
+                 self.x01 = list(response_data)
+             elif frame_type == 0x02:    # 0x02
+                 self.x02 = list(response_data)
++            elif frame_type == 0x03:
++                self.x03 = list(response_data)
++            elif frame_type == 0x04:
++                self.x04 = list(response_data)
++            elif frame_type == 0x06:
++                self.x06 = list(response_data)
+             elif frame_type == 0x05: # Set speed
+                 self.x05 = list(response_data)
+             elif frame_type == 0x20:
+@@ -289,8 +322,41 @@ class LinkerHandL6Can:
+         return self.version
+ 
+     def get_current_status(self):
+-        self.send_frame(0x01, [],sleep=0.005)
++        # Some L6 firmware does not answer an empty 0x01 query, only 0x09 (request all: 0x01/0x02/0x03)
++        self.last_request_time = time.time()
++        self.last_latency_ms = -1.0
++        self.send_frame(0x09, [],sleep=0.005)
+         return self.x01
++
++    def request_extras(self):
++        '''Query extra items: pressure 0x20-0x23, temperature 0x33, faults 0x35, current 0x36 (stays -1 on firmware that does not respond)'''
++        for ft in (0x20, 0x21, 0x22, 0x23, 0x33, 0x35, 0x36):
++            self.send_frame(ft, [], sleep=0.004)
++
++    def get_all_status(self):
++        '''Issue one 0x09 request and return a snapshot of all known status'''
++        self.get_current_status()
++        time.sleep(0.01)
++        return {
++            "position": list(self.x01),
++            "torque": list(self.x02) + list(self.x03),
++            "speed": list(self.x05) + list(self.x06),
++            "speed_set": self.speed_set,
++            "torque_set": self.torque_set,
++            "normal_force": list(self.normal_force),
++            "tangential_force": list(self.tangential_force),
++            "tangential_force_dir": list(self.tangential_force_dir),
++            "approach_inc": list(self.approach_inc),
++            "temperature": list(self.x33),
++            "fault": list(self.x35),
++            "current": list(self.x36),
++            "version": self.version,
++            "serial_number": list(self.serial_number),
++            "latency_ms": self.last_latency_ms,
++            "rx_count": self.rx_count,
++            "last_rx_time": self.last_rx_time,
++            "last_frames": dict(self.last_frames),
++        }
+         
+     def get_current_pub_status(self):
+         return self.x01

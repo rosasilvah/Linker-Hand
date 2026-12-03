@@ -1,0 +1,21 @@
+# LinkerHand console configuration (this project's own config; the official SDK's setting.yaml is left untouched)
+hand_type: left        # left / right
+hand_joint: L6         # O6 / L6 / L7 / L10 / L20 ...
+can: can0              # Linux: SocketCAN interface (see tools/can0_restart.sh); macOS: auto-detects /dev/cu.usbmodem*, or set a serial port path directly
+modbus: "None"         # RS-485 mode: /dev/ttyUSB0, otherwise "None"
+touch: false           # whether tactile sensors are fitted
+speed: 230             # speed sent automatically on startup (0-255); use a higher value for tracking
+torque: 200            # torque limit sent automatically on startup (0-255)
+urdf_dir: ""          # leave empty to auto-detect (third_party/linkerhand-urdf or ../ecosystem/linkerhand-urdf)
+
+# ---- Hand tracking (local camera / Windows stream -> MediaPipe) ----
+camera_url: 0          # 0 = local camera (1, 2... for other cameras); or the URL printed by win_cam_server.py on Windows: http://<IP>:8080/video
+track_hand: any        # any / left / right (which hand to track when two are visible)
+mirror: true           # front-facing cameras usually need mirroring
+ema: 0.6               # smoothing (One-Euro cutoff scale 0.05-1); smaller = smoother but more lag
+drive_rate_hz: 20      # rate at which tracked values are sent
+deadband: 4            # output deadband (counts)
+slew: 80               # max per-joint change per send (rate limit)
+tracker_backend: mediapipe   # mediapipe / rtmpose / yolo (switchable in the GUI; calibration is saved per backend)
+device: cpu                  # rtmpose/yolo inference device: cpu or cuda (requires onnxruntime-gpu / CUDA build of torch)
+yolo_weights: ""             # path to YOLO-pose 21-point hand .pt weights (no official Ultralytics pretrained model; train your own or use community weights)

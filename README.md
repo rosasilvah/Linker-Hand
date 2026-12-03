@@ -34,3 +34,13 @@
 ### Demo of what we want to do
 
 Zoom call 5 min
+
+## Software
+
+The control GUI (manual joint control, 3D URDF view, camera hand tracking, CAN link monitor; Linux and macOS) is in [`software/`](software/). See [`software/README.md`](software/README.md) to install and run it, and [`software/docs/macOS.md`](software/docs/macOS.md) for macOS.
+
+Clone with submodules (official SDK and URDF):
+
+```bash
+git clone --recurse-submodules https://github.com/rosasilvah/Linker-Hand.git
+```

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local calibration results (hand shapes differ per person; not committed)
+models/tracking_calib*.json
+
+# Editors
+.vscode/
+.idea/
+*.swp
