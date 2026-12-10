@@ -15,6 +15,7 @@ import os, sys
 sys.dont_write_bytecode = True   # do not write __pycache__ into the official SDK submodule
 import time, json
 import threading
+from dataclasses import replace
 from typing import List, Dict, Optional
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QObject
 from PyQt5.QtWidgets import (
@@ -56,6 +57,7 @@ from config.constants import _HAND_CONFIGS
 from sdk_names import joint_en, preset_en, group_en
 from hand3d_view import Hand3DView, find_urdf, HAS_GL
 from tracking_page import TrackingPage
+from motion_capture import MotionCapturePage
 from PyQt5.QtWidgets import QStackedWidget, QButtonGroup
 from LinkerHand.linker_hand_api import LinkerHandApi
 from LinkerHand.utils.color_msg import ColorMsg
@@ -597,6 +599,20 @@ class HandControlGUI(QWidget):
         self.hand_joint = api_manager.hand_joint
         self.hand_type = api_manager.hand_type
         self.hand_config = _HAND_CONFIGS[self.hand_joint]
+        if self.hand_joint == "L6":
+            # The bundled L6 example config has ring/pinky reversed relative to the SDK's
+            # get_finger_order() and the hardware position/status arrays.
+            corrected_presets = {
+                name: (list(pose[:4]) + [pose[5], pose[4]] if len(pose) == 6 else list(pose))
+                for name, pose in (self.hand_config.preset_actions or {}).items()
+            }
+            self.hand_config = replace(
+                self.hand_config,
+                joint_names_en=["thumb_cmc_pitch", "thumb_cmc_yaw", "index_mcp_pitch",
+                                "middle_mcp_pitch", "ring_mcp_pitch", "pinky_mcp_pitch"],
+                joint_names=["大拇指弯曲", "大拇指横摆", "食指弯曲", "中指弯曲", "无名指弯曲", "小拇指弯曲"],
+                preset_actions=corrected_presets,
+            )
         self.joint_names = list(self.hand_config.joint_names)
         self.n_joints = len(self.joint_names)
 
@@ -657,9 +673,26 @@ class HandControlGUI(QWidget):
                                           self._make_hand3d, self.log)
         self.tracking_page.drive_pose.connect(self.apply_tracked_pose)
 
+        # Reuse the 3D model's URDF limits to express targets in degrees.
+        model = getattr(self.hand3d, "model", None)
+        # Resolve URDF metadata by SDK joint name; the SDK/URDF order is ring before pinky.
+        sdk_joint_names = getattr(self.hand_config, "joint_names_en", None) or []
+        aliases = {"thumb_cmc_yaw": "thumb_cmc_roll"}
+        joint_model = []
+        for short_name in sdk_joint_names[:self.n_joints]:
+            urdf_name = model.find_joint(aliases.get(short_name, short_name)) if model else None
+            joint_model.append(model.joints.get(urdf_name) if model and urdf_name else None)
+        if len(joint_model) != self.n_joints:
+            joint_model = [None] * self.n_joints
+        self.motion_capture_page = MotionCapturePage(self.joint_names, joint_model,
+                                                    demo=self.api_manager.demo)
+        self.motion_capture_page.command_pose.connect(lambda pose: self.apply_pose(pose, "Motion capture"))
+        self.motion_capture_page.set_speed.connect(self.api_manager.publish_speed)
+
         self.pages = QStackedWidget()
         self.pages.addWidget(manual)
         self.pages.addWidget(self.tracking_page)
+        self.pages.addWidget(self.motion_capture_page)
         root.addWidget(self.pages, 1)
         self.page_group.buttonClicked.connect(lambda b: self.pages.setCurrentIndex(self.page_group.id(b)))
 
@@ -677,7 +710,7 @@ class HandControlGUI(QWidget):
         seg = QFrame(); seg.setObjectName("Segment")
         sl = QHBoxLayout(seg); sl.setContentsMargins(3, 3, 3, 3); sl.setSpacing(2)
         self.page_group = QButtonGroup(self); self.page_group.setExclusive(True)
-        for i, en in enumerate(("Manual", "Hand tracking")):
+        for i, en in enumerate(("Manual", "Hand tracking", "Motion capture")):
             b = QPushButton(); b.setObjectName("PageBtn"); b.setCheckable(True); b.setChecked(i == 0); b.setText(en)
             self.page_group.addButton(b, i); sl.addWidget(b)
         lay.addWidget(seg)
@@ -713,6 +746,8 @@ class HandControlGUI(QWidget):
                 t.stop()
         if getattr(self, "tracking_page", None) is not None:
             self.tracking_page.shutdown()
+        if getattr(self, "motion_capture_page", None) is not None:
+            self.motion_capture_page.shutdown()
         self.api_manager.shutdown()
         args = [a for a in sys.argv[1:] if a != "--demo"]
         os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + args)
@@ -1186,6 +1221,8 @@ class HandControlGUI(QWidget):
             self.hand3d.set_target(self.current_pose())
         if getattr(self, "tracking_page", None) is not None and pos:
             self.tracking_page.set_actual(pos)
+        if getattr(self, "motion_capture_page", None) is not None:
+            self.motion_capture_page.set_actual(pos, online=online)
 
     def update_frame_table(self, frames: Dict[int, tuple]):
         now = time.time()
@@ -1247,6 +1284,8 @@ class HandControlGUI(QWidget):
                 t.stop()
         if getattr(self, "tracking_page", None) is not None:
             self.tracking_page.shutdown()
+        if getattr(self, "motion_capture_page", None) is not None:
+            self.motion_capture_page.shutdown()
         self.api_manager.shutdown()
         super().closeEvent(event)
 
