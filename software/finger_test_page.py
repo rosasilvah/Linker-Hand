@@ -8,6 +8,8 @@ close/open times (mean ± SD), motion onset and how far the other fingers moved.
 """
 from typing import Dict, List, Optional
 
+from eval_recorder import group_moves
+
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QGroupBox, QSpinBox,
@@ -56,7 +58,9 @@ class FingerTestPage(QWidget):
         g.addWidget(self.btn_full, row, 0, 1, 4)
         self.btn_stop = QPushButton("Stop"); self.btn_stop.setProperty("category", "danger"); self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_requested.emit)
-        g.addWidget(self.btn_stop, row + 1, 0, 1, 4)
+        g.addWidget(self.btn_stop, row + 1, 0, 1, 3)
+        self.btn_clear = QPushButton("Clear results"); self.btn_clear.clicked.connect(self.clear_results)
+        g.addWidget(self.btn_clear, row + 1, 3)
         ll.addWidget(box)
 
         self.status = QLabel("Keep the hand clear. Each run starts with all fingers open; the others stay open while one finger moves.")
@@ -101,15 +105,28 @@ class FingerTestPage(QWidget):
 
     # ---------------- called by the main window ----------------
     def set_running(self, running: bool, text: str = ""):
-        for w in self.finger_buttons + [self.btn_full]:
+        for w in self.finger_buttons + [self.btn_full, self.btn_clear]:
             w.setEnabled(not running)
         self.btn_stop.setEnabled(running)
         if text:
             self.status.setText(text)
 
     def show_results(self, result: Dict, saved: str = ""):
-        self.result = result
-        groups = result.get("groups", {})
+        """Results accumulate over runs (e.g. Index at speed 50, then at 255) until Clear results."""
+        moves = (self.result or {}).get("moves", []) + result.get("moves", [])
+        self.result = {"moves": moves, "groups": group_moves(moves)}
+        self._fill(saved, len(result.get("moves", [])))
+
+    def clear_results(self):
+        self.result = None
+        for r in range(self.table.rowCount()):
+            for c in range(self.table.columnCount()):
+                self.table.item(r, c).setText("--"); self.table.item(r, c).setToolTip("")
+        self.status.setText("Results cleared.")
+        self._draw()
+
+    def _fill(self, saved: str = "", n_new: int = 0):
+        groups = self.result.get("groups", {})
         for r, n in enumerate(self.names):
             cells = []
             for direction, speed in (("close", SLOW), ("close", FAST), ("open", SLOW), ("open", FAST)):
@@ -130,8 +147,8 @@ class FingerTestPage(QWidget):
             cells.append((str(max(oth)) if oth else "--", "largest change of any other finger, counts"))
             for c, (v, tip) in enumerate(cells):
                 it = self.table.item(r, c); it.setText(v); it.setToolTip(tip)
-        n_moves = len(result.get("moves", []))
-        self.status.setText(f"{n_moves} single-finger moves analysed." + (f" Saved {saved}" if saved else ""))
+        n_all = len(self.result.get("moves", []))
+        self.status.setText(f"{n_new} new moves, {n_all} in the table (Clear results starts over)." + (f" Saved {saved}" if saved else ""))
         self._draw()
 
     def _draw(self, *_):

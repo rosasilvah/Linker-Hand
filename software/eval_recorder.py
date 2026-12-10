@@ -362,9 +362,16 @@ def compute_finger_test(joint_names: List[str], samples: List[Dict]) -> Dict:
             "others_max_counts": others_max,
             "trace": [[round(t[m] - ct, 4), int(ac[m, j])] for m in range(k - 1, end)],
         })
-    for mv in out["moves"]:
+    out["groups"] = group_moves(out["moves"])
+    return out
+
+
+def group_moves(moves: List[Dict]) -> Dict:
+    """Group single-finger moves by joint, direction and speed: mean ± SD of move time and onset."""
+    groups: Dict[str, Dict] = {}
+    for mv in moves:
         key = f"{mv['joint']}|{mv['direction']}|{mv['speed']}"
-        g = out["groups"].setdefault(key, {"joint": mv["joint"], "direction": mv["direction"], "speed": mv["speed"],
+        g = groups.setdefault(key, {"joint": mv["joint"], "direction": mv["direction"], "speed": mv["speed"],
                                            "move_ms": [], "onset_ms": [], "others_max_counts": [], "not_reached": 0})
         if mv["move_ms"] is None:
             g["not_reached"] += 1
@@ -373,12 +380,12 @@ def compute_finger_test(joint_names: List[str], samples: List[Dict]) -> Dict:
         if mv["onset_ms"] is not None:
             g["onset_ms"].append(mv["onset_ms"])
         g["others_max_counts"].append(mv["others_max_counts"])
-    for g in out["groups"].values():
+    for g in groups.values():
         g["n"] = len(g["move_ms"]) + g["not_reached"]
         g["move_ms_mean"], g["move_ms_sd"] = _mean_sd(g["move_ms"])
         g["onset_ms_mean"], g["onset_ms_sd"] = _mean_sd(g["onset_ms"])
         g["others_max"] = max(g["others_max_counts"]) if g["others_max_counts"] else None
-    return out
+    return groups
 
 
 def summary_lines(m: Dict) -> List[str]:
