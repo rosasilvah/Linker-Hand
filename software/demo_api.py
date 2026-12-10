@@ -47,6 +47,7 @@ class DemoL6Hand:
         self.last_latency_ms = REPLY_LATENCY_MS
         self.last_frames: Dict[int, tuple] = {}
         self._t_last = time.time()
+        self.obstacle: Dict[int, float] = {}     # demo only: joint -> position where a simulated object stops it closing
 
     # ---------------- Simulation ----------------
     def _step(self):
@@ -68,9 +69,12 @@ class DemoL6Hand:
             if sp <= 0 or tq <= 0:
                 continue                         # speed or torque limit is 0 -> this joint does not move
             rate = SAT_RATE * min(1.0, sp / SAT_SPEED)
-            d = self.target[i] - self.pos[i]
+            goal = self.target[i]
+            if i in self.obstacle and goal < self.pos[i]:
+                goal = max(goal, min(self.pos[i], self.obstacle[i]))   # closing against the simulated object
+            d = goal - self.pos[i]
             step = rate * dt
-            self.pos[i] = self.target[i] if abs(d) <= step else self.pos[i] + (step if d > 0 else -step)
+            self.pos[i] = goal if abs(d) <= step else self.pos[i] + (step if d > 0 else -step)
 
     def positions(self) -> List[int]:
         with self._lock:
