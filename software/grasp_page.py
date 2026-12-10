@@ -41,6 +41,7 @@ class GraspPage(QWidget):
         self.trials: List[Dict] = []
         self.csv_path = os.path.join(recordings_dir, time.strftime("grasp_trials_%Y%m%d_%H%M%S.csv"))
         self._last_t = None
+        self.allowed = None                        # set by the main window: callable -> bool (no tracking / test running)
         self.timer = QTimer(self); self.timer.setInterval(TICK_MS); self.timer.timeout.connect(self._tick)
 
         root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(12)
@@ -58,10 +59,10 @@ class GraspPage(QWidget):
         self.thumb = QSpinBox(); self.thumb.setRange(0, 255); self.thumb.setValue(100); g.addWidget(self.thumb, 3, 1)
         g.addWidget(QLabel("Speed:"), 4, 0)
         self.speed = QSpinBox(); self.speed.setRange(1, 255); self.speed.setValue(120); g.addWidget(self.speed, 4, 1)
-        g.addWidget(QLabel("Torque limit (≤ 200):"), 5, 0)
-        self.torque = QSpinBox(); self.torque.setRange(20, 200); self.torque.setValue(150); g.addWidget(self.torque, 5, 1)
+        g.addWidget(QLabel("Torque limit (≤ 150):"), 5, 0)
+        self.torque = QSpinBox(); self.torque.setRange(20, 150); self.torque.setValue(120); g.addWidget(self.torque, 5, 1)
         self.chk_obj = QCheckBox("Simulated soft object (demo only)")
-        self.chk_obj.setVisible(demo); self.chk_obj.setChecked(demo)
+        self.chk_obj.setVisible(demo); self.chk_obj.setChecked(False)
         self.chk_obj.toggled.connect(self.demo_object.emit)
         g.addWidget(self.chk_obj, 6, 0, 1, 3)
         btns = QHBoxLayout()
@@ -110,7 +111,7 @@ class GraspPage(QWidget):
         return self.ctrl is not None and self.ctrl.state != "idle"
 
     def grasp(self):
-        if self.active:
+        if self.active or (self.allowed is not None and not self.allowed()):
             return
         fingers = [i for i, c in enumerate(self.chk) if c.isChecked() and c.isEnabled()]
         if not fingers:
