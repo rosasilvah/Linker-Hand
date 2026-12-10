@@ -125,6 +125,51 @@ class TestMetrics(unittest.TestCase):
         self.assertLess(m["joints"]["middle"]["max_abs_err"], 200)
         self.assertEqual(m["joints"]["middle"]["onset_ms"], m["joints"]["index"]["onset_ms"])
 
+    def test_finger_test_close_time(self):
+        # one finger, close 255 -> 0 and open again, at two "speeds" (rates); move time = 70 ms + 255 / rate
+        out = []
+        for rate, speed in ((300.0, 50), (900.0, 255)):
+            s = simulate(rate=rate, moving=(2,), steps=((0.3, 0), (1.8, 255)), T=3.2, seed=3)
+            for x in s:
+                x["speed"] = speed
+                x["t"] += 10.0 * (speed == 255); x["cmd_t"] = None if x["cmd_t"] is None else x["cmd_t"] + 10.0 * (speed == 255)
+            out += s
+        r = er.compute_finger_test(NAMES, out)
+        self.assertEqual(len(r["moves"]), 4)
+        g = r["groups"]
+        slow, fast = g["index|close|50"], g["index|close|255"]
+        self.assertLessEqual(abs(slow["move_ms_mean"] - (70 + 1000 * 250 / 300)), 15)   # to within 5 counts of 0
+        self.assertLessEqual(abs(fast["move_ms_mean"] - (70 + 1000 * 250 / 900)), 15)
+        self.assertLessEqual(abs(slow["onset_ms_mean"] - 70), 10)
+        self.assertEqual(slow["others_max"], 0)
+        self.assertIn("index|open|255", g)
+
+    def test_finger_test_flags_other_fingers_and_ignores_multi_joint_moves(self):
+        s = simulate(moving=(2,), steps=((0.3, 0),), T=1.5)
+        for x in s:
+            if x["t"] > 0.5:
+                x["actual"][3] = 240                  # middle finger dragged along by 15 counts
+        s2 = simulate(moving=(2, 3), steps=((0.3, 0),), T=1.5)   # two joints commanded at once: not a single-finger move
+        r = er.compute_finger_test(NAMES, s)
+        self.assertEqual(r["moves"][0]["others_max_counts"], 15)
+        self.assertEqual(er.compute_finger_test(NAMES, s2)["moves"], [])
+
+    def test_csv_roundtrip_with_speed_and_old_format(self):
+        rec = er.SessionRecorder(NAMES); rec.start(); rec.samples = simulate()
+        for x in rec.samples: x["speed"] = 50
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.csv"); rec.save_csv(path)
+            _, back = er.load_csv(path)
+            self.assertEqual(back[3]["speed"], 50)
+            old = os.path.join(d, "old.csv")                 # a recording from before cmd_t_s / speed existed
+            with open(path) as f, open(old, "w") as g:
+                rows = [r.rstrip("\n").split(",") for r in f]
+                for r in rows:
+                    g.write(",".join(r[:1] + r[2:4] + r[5:]) + "\n")
+            names, back2 = er.load_csv(old)
+        self.assertEqual(names, NAMES); self.assertIsNone(back2[3]["speed"]); self.assertIsNone(back2[3]["cmd_t"])
+        self.assertEqual(back2[7]["target"], rec.samples[7]["target"])
+
     def test_no_motion(self):
         s = simulate(moving=())
         m = er.compute_metrics(NAMES, s)

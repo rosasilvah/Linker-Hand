@@ -58,7 +58,8 @@ from sdk_names import joint_en, preset_en, group_en
 from hand3d_view import Hand3DView, find_urdf, HAS_GL
 from tracking_page import TrackingPage
 from motion_capture import MotionCapturePage
-from eval_recorder import SessionRecorder, compute_metrics, summary_lines
+from eval_recorder import SessionRecorder, compute_metrics, summary_lines, compute_finger_test
+from finger_test_page import FingerTestPage
 from PyQt5.QtWidgets import QStackedWidget, QButtonGroup
 from LinkerHand.linker_hand_api import LinkerHandApi
 from LinkerHand.utils.color_msg import ColorMsg
@@ -80,6 +81,7 @@ EVAL_POLL_MS = 25             # sampling period while recording (40 Hz, under th
                               # on the GUI thread a real-hand poll (~16 ms) plus redraws only managed one sample per ~85 ms
 STEP_TEST = [("open", 255), ("half", 128)] * 3 + [("open", 255)]   # automatic step test: pose, value for every joint
 STEP_HOLD_MS = 1200           # hold time of each step-test pose
+FINGER_HOLD_MS = {50: 2500, 255: 1300}   # finger test: hold per close / open move, by speed setting (slow moves take longer)
 RECORDINGS_DIR = os.path.join(current_dir, "recordings")
 
 FRAME_NAMES_EN = {
@@ -704,6 +706,8 @@ class HandControlGUI(QWidget):
         self.recorder = SessionRecorder(self.eval_names)
         self.step_timer: Optional[QTimer] = None
         self.step_index = 0
+        self.program: List[Dict] = []                 # motion program run by the step test / finger test
+        self.program_kind = ""
 
         api_manager.status_updated.connect(self.log)
         api_manager.matrix_data_updated.connect(self.update_matrix_display)
@@ -775,6 +779,11 @@ class HandControlGUI(QWidget):
         self.pages.addWidget(manual)
         self.pages.addWidget(self.tracking_page)
         self.pages.addWidget(self.motion_capture_page)
+        self.finger_test_page = FingerTestPage(self.eval_names)
+        self.finger_test_page.run_single.connect(lambda j, sp: self.start_finger_test([j], [sp], 1))
+        self.finger_test_page.run_full.connect(lambda n: self.start_finger_test(list(range(self.n_joints)), [50, 255], n))
+        self.finger_test_page.stop_requested.connect(self.on_stop_clicked)
+        self.pages.addWidget(self.finger_test_page)
         root.addWidget(self.pages, 1)
         self.page_group.buttonClicked.connect(lambda b: self.pages.setCurrentIndex(self.page_group.id(b)))
 
@@ -792,7 +801,7 @@ class HandControlGUI(QWidget):
         seg = QFrame(); seg.setObjectName("Segment")
         sl = QHBoxLayout(seg); sl.setContentsMargins(3, 3, 3, 3); sl.setSpacing(2)
         self.page_group = QButtonGroup(self); self.page_group.setExclusive(True)
-        for i, en in enumerate(("Manual", "Hand tracking", "Motion capture")):
+        for i, en in enumerate(("Manual", "Hand tracking", "Motion capture", "Finger test")):
             b = QPushButton(); b.setObjectName("PageBtn"); b.setCheckable(True); b.setChecked(i == 0); b.setText(en)
             self.page_group.addButton(b, i); sl.addWidget(b)
         lay.addWidget(seg)
@@ -1144,7 +1153,7 @@ class HandControlGUI(QWidget):
         if tp is not None and tp.chk_drive.isChecked():
             return "tracking"
         if self.step_timer is not None:
-            return "step_test"
+            return self.program_kind or "step_test"
         if (self.cycle_timer and self.cycle_timer.isActive()) or (self.playback_timer and self.playback_timer.isActive()):
             return "preset"
         return "manual"
@@ -1174,7 +1183,7 @@ class HandControlGUI(QWidget):
         self.btn_step.setEnabled(True)
         if not self.recorder.samples:
             self.eval_status.setText("Nothing recorded (no status replies from the hand)")
-            return
+            return None
         stamp = time.strftime("%Y%m%d_%H%M%S")
         base = os.path.join(RECORDINGS_DIR, f"eval_{stamp}")
         try:
@@ -1182,7 +1191,7 @@ class HandControlGUI(QWidget):
         except Exception as e:
             self.eval_status.setText(f"Save failed: {e}")
             self.log("error", f"Evaluation save failed: {e}")
-            return
+            return None
         try:
             m = compute_metrics(self.eval_names, self.recorder.samples)
             self.show_metrics(m)
@@ -1196,14 +1205,17 @@ class HandControlGUI(QWidget):
         except Exception as e:
             self.eval_status.setText(f"Saved {os.path.relpath(base, current_dir)}.csv; analysis failed: {e}")
             self.log("error", f"Evaluation analysis failed (raw CSV kept): {e}")
+        return base
 
     def _drain_samples(self):
         """Move the sampler thread's readings into the recorder (GUI thread only)."""
         src = self._record_source()
         for sn in self.api_manager.take_samples():
             pf = (sn.get("last_frames") or {}).get(1)        # (receive time, data) of the latest position frame
+            ss = sn.get("speed_set")                         # speed limit that was sent (all joints get the same value)
             self.recorder.add_state(sn.get("target"), sn.get("position") or [], sn.get("online", False), src,
-                                    cmd_time=sn.get("target_time"), pos_time=pf[0] if pf else None)
+                                    cmd_time=sn.get("target_time"), pos_time=pf[0] if pf else None,
+                                    speed=max(ss) if ss else None)
 
     def _update_eval_status(self):
         n = len(self.recorder.samples)
@@ -1228,39 +1240,82 @@ class HandControlGUI(QWidget):
                 it = self.eval_table.item(i, c); it.setText(v); it.setToolTip(tip)
 
     def start_step_test(self):
+        prog = [{"label": f"Step test ({name})", "pose": [v] * self.n_joints, "hold_ms": STEP_HOLD_MS} for name, v in STEP_TEST]
+        self._run_program(prog, "step_test")
+
+    def start_finger_test(self, joints: List[int], speeds: List[int], trials: int):
+        """Each listed finger closes fully and opens again alone, at each speed, `trials` times; the others stay open."""
+        prog = []
+        for sp in speeds:
+            hold = FINGER_HOLD_MS.get(sp, max(FINGER_HOLD_MS.values()))
+            prog.append({"label": f"Finger test: all open, speed {sp}", "pose": [255] * self.n_joints, "speed": sp, "hold_ms": 1000})
+            for j in joints:
+                for k in range(trials):
+                    close = [255] * self.n_joints; close[j] = 0
+                    nm = self.eval_names[j]
+                    prog.append({"label": f"Finger test: {nm} close, speed {sp}, trial {k + 1}", "pose": close, "hold_ms": hold})
+                    prog.append({"label": f"Finger test: {nm} open, speed {sp}, trial {k + 1}", "pose": [255] * self.n_joints, "hold_ms": hold})
+        secs = sum(p["hold_ms"] for p in prog) / 1000
+        self.finger_test_page.set_running(True, f"Running {len(prog)} moves (≈ {secs:.0f} s). Stop aborts.")
+        self._run_program(prog, "finger_test")
+
+    def _run_program(self, program: List[Dict], kind: str):
         tp = getattr(self, "tracking_page", None)
         if tp is not None and tp.chk_drive.isChecked():
             QMessageBox.warning(self, "Tracking is driving the hand",
-                                "Untick \"Drive the robot hand\" on the Hand tracking page before running the step test.")
+                                "Untick \"Drive the robot hand\" on the Hand tracking page before running a test.")
+            if kind == "finger_test":
+                self.finger_test_page.set_running(False, "Not started: hand tracking is driving the hand.")
+            return
+        if self.step_timer is not None:
             return
         if self.cycle_timer and self.cycle_timer.isActive() or self.playback_timer and self.playback_timer.isActive():
             self.on_stop_clicked()
+        self.program, self.program_kind, self.step_index = program, kind, 0
         self.start_recording()
         self.btn_rec.setEnabled(False)
         self._lock_controls(True)
-        self.step_index = 0
-        self.step_timer = QTimer(self); self.step_timer.timeout.connect(self._step_test_next)
+        self.step_timer = QTimer(self); self.step_timer.setSingleShot(True); self.step_timer.timeout.connect(self._step_test_next)
+        self.log("info", f"{kind}: {len(program)} poses (Stop all aborts)")
         self._step_test_next()
-        self.step_timer.start(STEP_HOLD_MS)
-        self.log("info", f"Step test: {len(STEP_TEST)} poses, {STEP_HOLD_MS} ms each (Stop all aborts)")
 
     def _step_test_next(self):
-        if self.step_index >= len(STEP_TEST):
+        if self.step_timer is None:
+            return
+        if self.step_index >= len(self.program):
             self._end_step_test()
             return
-        name, v = STEP_TEST[self.step_index]
-        self.apply_pose([v] * self.n_joints, f"Step test {self.step_index + 1}/{len(STEP_TEST)} ({name})")
+        step = self.program[self.step_index]
+        if step.get("speed") is not None:
+            self.api_manager.publish_speed(step["speed"])
+        self.apply_pose(step["pose"], f"{step['label']} [{self.step_index + 1}/{len(self.program)}]")
         self.step_index += 1
+        self.step_timer.start(step["hold_ms"])
 
     def _end_step_test(self, aborted: bool = False):
         if self.step_timer is not None:
             self.step_timer.stop(); self.step_timer = None
+        kind = self.program_kind
         self.btn_rec.setEnabled(True)
         self._lock_controls(False)
-        if self.recorder.active:
-            self.stop_recording()
+        if kind == "finger_test":
+            self.api_manager.publish_speed(self.speed_slider.value())   # back to the normal speed setting
+        base = self.stop_recording() if self.recorder.active else None
+        if kind == "finger_test":
+            saved = ""
+            try:
+                r = compute_finger_test(self.eval_names, self.recorder.samples)
+                if base:
+                    with open(base + "_fingers.json", "w", encoding="utf-8") as f:
+                        json.dump(r, f, indent=1)
+                    saved = os.path.relpath(base, current_dir) + ".csv / _fingers.json"
+                self.finger_test_page.show_results(r, saved)
+            except Exception as e:
+                self.log("error", f"Finger test analysis failed (raw CSV kept): {e}")
+            self.finger_test_page.set_running(False, ("Aborted. " if aborted else "") + self.finger_test_page.status.text())
+        self.program, self.program_kind = [], ""
         if aborted:
-            self.log("warning", "Step test aborted")
+            self.log("warning", "Test aborted")
 
     def _lock_controls(self, locked: bool):
         """While the step test runs nothing else may command the hand: sliders, presets, cycling, replay, the pose bar
@@ -1270,6 +1325,9 @@ class HandControlGUI(QWidget):
         tp = getattr(self, "tracking_page", None)
         if tp is not None:
             tp.chk_drive.setEnabled(not locked)
+        ftp = getattr(self, "finger_test_page", None)
+        if ftp is not None:
+            ftp.set_running(locked)                   # its Stop button stays usable and aborts whatever test runs
         mc = getattr(self, "motion_capture_page", None)
         if mc is not None:
             if locked:

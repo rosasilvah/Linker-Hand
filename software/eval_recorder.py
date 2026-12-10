@@ -76,7 +76,7 @@ class SessionRecorder:
         self._track_t = time.time()
 
     def add_state(self, target: Optional[List[int]], actual: Optional[List[int]], online: bool, source: str = "manual",
-                  cmd_time: Optional[float] = None, pos_time: Optional[float] = None):
+                  cmd_time: Optional[float] = None, pos_time: Optional[float] = None, speed: Optional[int] = None):
         """cmd_time: wall-clock time the current target was sent (HandApiManager.last_publish_time); makes onset exact.
         pos_time: wall-clock time the position frame was received; used as the sample time (the status call returns
         ~15 ms after the reply on the real hand). A repeated pos_time means no new position arrived: the sample is skipped."""
@@ -98,6 +98,7 @@ class SessionRecorder:
             "actual": list(actual[:self.n]),
             "track": list(self._track) if fresh else None,
             "sigma": self._sigma if fresh else None,
+            "speed": speed,
         })
 
     # ---------------- Export ----------------
@@ -105,7 +106,7 @@ class SessionRecorder:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["t_s", "cmd_t_s", "source", "online"]
+            w.writerow(["t_s", "cmd_t_s", "source", "online", "speed"]
                        + [f"target_{j}" for j in self.joint_names]
                        + [f"actual_{j}" for j in self.joint_names]
                        + [f"tracked_{j}" for j in self.joint_names] + ["jitter_sigma"])
@@ -113,26 +114,29 @@ class SessionRecorder:
                 tr = s["track"] if s["track"] is not None else [""] * self.n
                 sg = "" if s["sigma"] is None else f"{s['sigma']:.2f}"
                 ct = "" if s.get("cmd_t") is None else f"{s['cmd_t']:.4f}"
-                w.writerow([f"{s['t']:.4f}", ct, s["source"], s["online"]] + s["target"] + s["actual"] + tr + [sg])
+                sp = "" if s.get("speed") is None else s["speed"]
+                w.writerow([f"{s['t']:.4f}", ct, s["source"], s["online"], sp] + s["target"] + s["actual"] + tr + [sg])
 
 
 def load_csv(path: str):
-    """Returns (joint_names, samples) in the same form SessionRecorder keeps them."""
+    """Returns (joint_names, samples) in the same form SessionRecorder keeps them. Columns are found by name,
+    so recordings from older versions (without cmd_t_s / speed) still load."""
     with open(path, newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
     head, body = rows[0], rows[1:]
+    col = {h: i for i, h in enumerate(head)}
     names = [h[len("target_"):] for h in head if h.startswith("target_")]
-    n = len(names)
+    num = lambda r, h, cast=float: None if h not in col or r[col[h]] == "" else cast(r[col[h]])
     samples = []
-    o = 4                                     # t_s, cmd_t_s, source, online
     for r in body:
-        tr = r[o + 2 * n: o + 3 * n]
+        tr = [r[col["tracked_" + n]] for n in names] if "tracked_" + names[0] in col else [""]
         samples.append({
-            "t": float(r[0]), "cmd_t": None if r[1] == "" else float(r[1]), "source": r[2], "online": int(r[3]),
-            "target": [int(float(x)) for x in r[o:o + n]],
-            "actual": [int(float(x)) for x in r[o + n:o + 2 * n]],
-            "track": None if not tr or tr[0] == "" else [int(float(x)) for x in tr],
-            "sigma": None if r[o + 3 * n] == "" else float(r[o + 3 * n]),
+            "t": float(r[col["t_s"]]), "cmd_t": num(r, "cmd_t_s"), "source": r[col["source"]], "online": int(r[col["online"]]),
+            "speed": num(r, "speed", lambda x: int(float(x))),
+            "target": [int(float(r[col["target_" + n]])) for n in names],
+            "actual": [int(float(r[col["actual_" + n]])) for n in names],
+            "track": None if tr[0] == "" else [int(float(x)) for x in tr],
+            "sigma": num(r, "jitter_sigma"),
         })
     return names, samples
 
@@ -181,13 +185,46 @@ def estimate_lag(t: np.ndarray, target: np.ndarray, actual: np.ndarray, cmd_t: O
     return best_d
 
 
-def onset_latencies(t: np.ndarray, target: np.ndarray, actual: np.ndarray, cmd_t: Optional[np.ndarray] = None) -> List[float]:
-    """Command → motion-start delay (s) for every target step of at least STEP_MIN counts.
+def _onset_after(t: np.ndarray, target: np.ndarray, actual: np.ndarray, ct: np.ndarray, k: int) -> Optional[float]:
+    """Motion start (s after the command) for the target step that first shows at sample k, or None.
 
-    Polls are 20 ms apart, so the start of motion usually falls between two polls. It is found by extending the
-    joint's motion back to zero progress, using the slope between the first two polls that show movement
-    (the joints move at a nearly constant rate, see demo_api.py), kept inside the poll interval where motion
+    Samples are ~25 ms apart, so the start of motion usually falls between two of them. It is found by extending the
+    joint's motion back to zero progress, using the slope between the first two samples that show movement
+    (the joints move at a nearly constant rate, see demo_api.py), kept inside the interval where motion
     began; without a usable slope the middle of that interval is used."""
+    jump = target[k] - target[k - 1]
+    start = actual[k - 1]
+    sgn = 1.0 if jump > 0 else -1.0
+    prog = sgn * (actual - start)
+    m_det = None
+    for m in range(k, len(t)):
+        if target[m] != target[k] or t[m] - t[m - 1] > GAP_S:
+            break                                     # superseded by a newer command, or the hand stopped replying
+        if prog[m] >= ONSET_COUNTS:
+            m_det = m
+            break
+    if m_det is None:
+        return None
+    m0 = m_det                                        # first sample of the motion: walk back while there is any progress
+    while m0 > k and prog[m0 - 1] > NOISE_COUNTS:
+        m0 -= 1
+    # the joint started moving between these two samples (changes within the ±NOISE_COUNTS band before them are
+    # read as noise: the real L6 jitters at rest, which matters more than very slow joints, see tests)
+    lo, hi = t[m0 - 1], t[m0]
+    t_on = None
+    if (m0 + 1 < len(t) and target[m0 + 1] == target[k] and prog[m0 + 1] > prog[m0]
+            and prog[m0 + 1] < abs(jump) - 1 and t[m0 + 1] - t[m0] <= GAP_S):
+        rate = (prog[m0 + 1] - prog[m0]) / (t[m0 + 1] - t[m0])     # still mid-stroke: extend the motion back
+        t_on = min(hi, max(lo, t[m0] - prog[m0] / rate))
+    if t_on is None:
+        t_on = 0.5 * (lo + hi)
+    if t_on < ct[k]:
+        return None                                   # moved before the command: not caused by it
+    return t_on - ct[k]
+
+
+def onset_latencies(t: np.ndarray, target: np.ndarray, actual: np.ndarray, cmd_t: Optional[np.ndarray] = None) -> List[float]:
+    """Command → motion-start delay (s) for every target step of at least STEP_MIN counts, from rest."""
     out = []
     ct = command_times(t, target, cmd_t)
     last_change = -np.inf
@@ -195,8 +232,7 @@ def onset_latencies(t: np.ndarray, target: np.ndarray, actual: np.ndarray, cmd_t
         if target[k] == target[k - 1]:
             continue
         prev_change, last_change = last_change, ct[k]
-        jump = target[k] - target[k - 1]
-        if abs(jump) < STEP_MIN:
+        if abs(target[k] - target[k - 1]) < STEP_MIN:
             continue
         # only steps from rest: during continuous motion (e.g. hand tracking) the joint is already moving,
         # so "time until it moves" would measure nothing; the lag estimate covers that case
@@ -205,34 +241,9 @@ def onset_latencies(t: np.ndarray, target: np.ndarray, actual: np.ndarray, cmd_t
         win = actual[(t >= t[k - 1] - REST_WIN_S) & (t <= t[k - 1])]
         if len(win) and np.ptp(win) > REST_STILL:
             continue
-        start = actual[k - 1]
-        sgn = 1.0 if jump > 0 else -1.0
-        prog = sgn * (actual - start)
-        m_det = None
-        for m in range(k, len(t)):
-            if target[m] != target[k] or t[m] - t[m - 1] > GAP_S:
-                break                                 # superseded by a newer command, or the hand stopped replying
-            if prog[m] >= ONSET_COUNTS:
-                m_det = m
-                break
-        if m_det is None:
-            continue
-        m0 = m_det                                    # first poll of the motion: walk back while there is any progress
-        while m0 > k and prog[m0 - 1] > NOISE_COUNTS:
-            m0 -= 1
-        # the joint started moving between these two samples (changes within the ±NOISE_COUNTS band before them are
-        # read as noise: the real L6 jitters at rest, which matters more than very slow joints, see tests)
-        lo, hi = t[m0 - 1], t[m0]
-        t_on = None
-        if (m0 + 1 < len(t) and target[m0 + 1] == target[k] and prog[m0 + 1] > prog[m0]
-                and prog[m0 + 1] < abs(jump) - 1 and t[m0 + 1] - t[m0] <= GAP_S):
-            rate = (prog[m0 + 1] - prog[m0]) / (t[m0 + 1] - t[m0])     # still mid-stroke: extend the motion back
-            t_on = min(hi, max(lo, t[m0] - prog[m0] / rate))
-        if t_on is None:
-            t_on = 0.5 * (lo + hi)
-        if t_on < ct[k]:
-            continue                                  # moved before the command: not caused by it
-        out.append(t_on - ct[k])
+        o = _onset_after(t, target, actual, ct, k)
+        if o is not None:
+            out.append(o)
     return out
 
 
@@ -295,6 +306,79 @@ def compute_metrics(joint_names: List[str], samples: List[Dict]) -> Dict:
     sm["poll_period_ms"] = round(1000 * float(np.median(np.diff(t)))) if len(t) > 1 else None
     sm["exact_command_times"] = bool(np.any(~np.isnan(cmd_t)))
     return res
+
+
+SETTLE_COUNTS = 5        # a move is complete once the joint is within this many counts of its target (as tools/linkerhand_step_test.py)
+
+
+def _mean_sd(xs: List[float]):
+    if not xs:
+        return None, None
+    return round(float(np.mean(xs))), (round(float(np.std(xs, ddof=1))) if len(xs) > 1 else None)
+
+
+def compute_finger_test(joint_names: List[str], samples: List[Dict]) -> Dict:
+    """Single-finger moves: every target change that moves exactly one joint by ≥ STEP_MIN counts.
+
+    For each move: motion onset, move time (command → within SETTLE_COUNTS of the target, interpolated between
+    samples) and the largest movement of the other joints until the next command. Grouped by joint, direction
+    (close = towards 0, open = towards 255) and speed setting, as mean ± SD (sample SD)."""
+    samples = [s for s in samples if s["online"]]
+    out = {"moves": [], "groups": {}}
+    if len(samples) < 5:
+        return out
+    t, tg, ac = _arrays(samples)
+    remove_spikes(ac)
+    cmd_t = np.array([np.nan if s.get("cmd_t") is None else s["cmd_t"] for s in samples], dtype=float)
+    cts = [command_times(t, tg[:, j], cmd_t) for j in range(tg.shape[1])]
+    change = [k for k in range(1, len(t)) if np.any(tg[k] != tg[k - 1])]
+    for n_c, k in enumerate(change):
+        moved = [j for j in range(tg.shape[1]) if tg[k, j] != tg[k - 1, j]]
+        if len(moved) != 1 or abs(tg[k, moved[0]] - tg[k - 1, moved[0]]) < STEP_MIN:
+            continue
+        j = moved[0]
+        end = change[n_c + 1] if n_c + 1 < len(change) else len(t)
+        ct = cts[j][k]
+        onset = _onset_after(t, tg[:, j], ac[:, j], cts[j], k)
+        move_t = None
+        for m in range(k, end):
+            if t[m] - t[m - 1] > GAP_S:
+                break
+            d1 = abs(ac[m, j] - tg[k, j])
+            if d1 <= SETTLE_COUNTS:
+                d0 = abs(ac[m - 1, j] - tg[k, j])
+                frac = (d0 - SETTLE_COUNTS) / (d0 - d1) if d0 > d1 else 1.0
+                move_t = max(0.0, t[m - 1] + min(1.0, max(0.0, frac)) * (t[m] - t[m - 1]) - ct)
+                break
+        others = [i for i in range(tg.shape[1]) if i != j]
+        seg = ac[k - 1:end][:, others]
+        others_max = int(np.max(np.abs(seg - seg[0]))) if len(seg) else 0
+        speed = samples[k].get("speed")
+        out["moves"].append({
+            "joint": joint_names[j], "direction": "close" if tg[k, j] < tg[k - 1, j] else "open", "speed": speed,
+            "from": int(tg[k - 1, j]), "to": int(tg[k, j]),
+            "onset_ms": None if onset is None else round(1000 * onset),
+            "move_ms": None if move_t is None else round(1000 * move_t),
+            "others_max_counts": others_max,
+            "trace": [[round(t[m] - ct, 4), int(ac[m, j])] for m in range(k - 1, end)],
+        })
+    for mv in out["moves"]:
+        key = f"{mv['joint']}|{mv['direction']}|{mv['speed']}"
+        g = out["groups"].setdefault(key, {"joint": mv["joint"], "direction": mv["direction"], "speed": mv["speed"],
+                                           "move_ms": [], "onset_ms": [], "others_max_counts": [], "not_reached": 0})
+        if mv["move_ms"] is None:
+            g["not_reached"] += 1
+        else:
+            g["move_ms"].append(mv["move_ms"])
+        if mv["onset_ms"] is not None:
+            g["onset_ms"].append(mv["onset_ms"])
+        g["others_max_counts"].append(mv["others_max_counts"])
+    for g in out["groups"].values():
+        g["n"] = len(g["move_ms"]) + g["not_reached"]
+        g["move_ms_mean"], g["move_ms_sd"] = _mean_sd(g["move_ms"])
+        g["onset_ms_mean"], g["onset_ms_sd"] = _mean_sd(g["onset_ms"])
+        g["others_max"] = max(g["others_max_counts"]) if g["others_max_counts"] else None
+    return out
 
 
 def summary_lines(m: Dict) -> List[str]:
