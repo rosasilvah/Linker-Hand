@@ -60,6 +60,7 @@ from tracking_page import TrackingPage
 from motion_capture import MotionCapturePage
 from eval_recorder import SessionRecorder, compute_metrics, summary_lines, compute_finger_test
 from finger_test_page import FingerTestPage
+from grasp_page import GraspPage
 from PyQt5.QtWidgets import QStackedWidget, QButtonGroup
 from LinkerHand.linker_hand_api import LinkerHandApi
 from LinkerHand.utils.color_msg import ColorMsg
@@ -82,6 +83,7 @@ EVAL_POLL_MS = 25             # sampling period while recording (40 Hz, under th
 STEP_TEST = [("open", 255), ("half", 128)] * 3 + [("open", 255)]   # automatic step test: pose, value for every joint
 STEP_HOLD_MS = 1200           # hold time of each step-test pose
 FINGER_HOLD_MS = {50: 2500, 255: 1300}   # finger test: hold per close / open move, by speed setting (slow moves take longer)
+DEMO_OBJECT = {0: 150, 2: 120, 3: 115, 4: 120, 5: 135}   # demo only: where a simulated soft object stops each finger
 RECORDINGS_DIR = os.path.join(current_dir, "recordings")
 
 FRAME_NAMES_EN = {
@@ -462,6 +464,15 @@ class HandApiManager(QObject):
         self._sampler.join(timeout=1.0)
         self._sampler = None
 
+    def latest_position(self):
+        """(arrival time, positions) of the newest position frame read by the sampler, or None."""
+        with self._sample_lock:
+            sn = self._sampler_latest
+        if not sn or not sn.get("position"):
+            return None
+        pf = (sn.get("last_frames") or {}).get(1)
+        return (pf[0] if pf else sn.get("last_rx_time", time.time())), list(sn["position"])
+
     def take_samples(self) -> List[Dict]:
         with self._sample_lock:
             out, self._samples = self._samples, []
@@ -784,6 +795,15 @@ class HandControlGUI(QWidget):
         self.finger_test_page.run_full.connect(lambda n: self.start_finger_test(list(range(self.n_joints)), [50, 255], n))
         self.finger_test_page.stop_requested.connect(self.on_stop_clicked)
         self.pages.addWidget(self.finger_test_page)
+        self.grasp_page = GraspPage(self.eval_names, self.api_manager.latest_position, RECORDINGS_DIR, demo=self.api_manager.demo)
+        self.grasp_page.send_pose.connect(lambda pose, label: self.apply_pose(pose, label))
+        self.grasp_page.set_speed.connect(self.api_manager.publish_speed)
+        self.grasp_page.set_torque.connect(self.api_manager.publish_torque)
+        self.grasp_page.trial_started.connect(self._grasp_started)
+        self.grasp_page.trial_finished.connect(self._grasp_finished)
+        self.grasp_page.demo_object.connect(self._set_demo_object)
+        self._set_demo_object(self.api_manager.demo)
+        self.pages.addWidget(self.grasp_page)
         root.addWidget(self.pages, 1)
         self.page_group.buttonClicked.connect(lambda b: self.pages.setCurrentIndex(self.page_group.id(b)))
 
@@ -801,7 +821,7 @@ class HandControlGUI(QWidget):
         seg = QFrame(); seg.setObjectName("Segment")
         sl = QHBoxLayout(seg); sl.setContentsMargins(3, 3, 3, 3); sl.setSpacing(2)
         self.page_group = QButtonGroup(self); self.page_group.setExclusive(True)
-        for i, en in enumerate(("Manual", "Hand tracking", "Motion capture", "Finger test")):
+        for i, en in enumerate(("Manual", "Hand tracking", "Motion capture", "Finger test", "Grasp && hold")):
             b = QPushButton(); b.setObjectName("PageBtn"); b.setCheckable(True); b.setChecked(i == 0); b.setText(en)
             self.page_group.addButton(b, i); sl.addWidget(b)
         lay.addWidget(seg)
@@ -1154,6 +1174,9 @@ class HandControlGUI(QWidget):
             return "tracking"
         if self.step_timer is not None:
             return self.program_kind or "step_test"
+        gp = getattr(self, "grasp_page", None)
+        if gp is not None and gp.active:
+            return "grasp"
         if (self.cycle_timer and self.cycle_timer.isActive()) or (self.playback_timer and self.playback_timer.isActive()):
             return "preset"
         return "manual"
@@ -1317,7 +1340,7 @@ class HandControlGUI(QWidget):
         if aborted:
             self.log("warning", "Test aborted")
 
-    def _lock_controls(self, locked: bool):
+    def _lock_controls(self, locked: bool, owner: str = ""):
         """While the step test runs nothing else may command the hand: sliders, presets, cycling, replay, the pose bar
         and tracking drive are disabled. Stop all stays enabled (it aborts the test)."""
         for w in (self.joint_panel, self.preset_group, self.cycle_button, self.play_button, self.pose_bar):
@@ -1328,11 +1351,37 @@ class HandControlGUI(QWidget):
         ftp = getattr(self, "finger_test_page", None)
         if ftp is not None:
             ftp.set_running(locked)                   # its Stop button stays usable and aborts whatever test runs
+        gp = getattr(self, "grasp_page", None)
+        if gp is not None and owner != "grasp":
+            gp.set_locked(locked)
         mc = getattr(self, "motion_capture_page", None)
         if mc is not None:
             if locked:
                 mc.stop_capture("Stopped: the evaluation step test is driving the hand.")
             mc.setEnabled(not locked)
+
+    # ---- grasp and hold ----
+    def _grasp_started(self):
+        if self.cycle_timer and self.cycle_timer.isActive() or self.playback_timer and self.playback_timer.isActive():
+            self.on_stop_clicked()
+        if not self.recorder.active:
+            self.start_recording()
+        self.btn_rec.setEnabled(False); self.btn_step.setEnabled(False)
+        self._lock_controls(True, owner="grasp")
+
+    def _grasp_finished(self, rec: Dict):
+        self.api_manager.publish_speed(self.speed_slider.value())     # back to the normal settings
+        self.api_manager.publish_torque(self.torque_slider.value())
+        self._lock_controls(False, owner="grasp")
+        self.btn_rec.setEnabled(True)
+        if self.recorder.active:
+            self.stop_recording()
+        self.log("info", f"Grasp trial: {rec['result']}, contacts {rec['contacts']}, lost contact {rec['slipped']}")
+
+    def _set_demo_object(self, on: bool):
+        hand = getattr(getattr(self.api_manager, "api", None), "hand", None)
+        if self.api_manager.demo and hand is not None and hasattr(hand, "obstacle"):
+            hand.obstacle = dict(DEMO_OBJECT) if on else {}
 
     def open_recordings_dir(self):
         os.makedirs(RECORDINGS_DIR, exist_ok=True)
@@ -1424,6 +1473,9 @@ class HandControlGUI(QWidget):
             self.playback_timer.stop(); self.playback_timer = None; stopped = True
         if self.step_timer is not None:
             self._end_step_test(aborted=True); stopped = True
+        gp = getattr(self, "grasp_page", None)
+        if gp is not None and gp.active:
+            gp.abort(); stopped = True
         self.log("warning", "Cycle/replay stopped" if stopped else "Nothing is running")
 
     def on_cycle_clicked(self):
