@@ -7,7 +7,7 @@ import grasp as G
 NAMES = ["Thumb flex", "Thumb abduction", "Index", "Middle", "Ring", "Pinky"]
 
 
-def run(obstacle=None, rate=600.0, slip_at=None, fingers=(0, 2, 3, 4, 5), dt=0.025, jitter=False):
+def run(obstacle=None, rate=600.0, slip_at=None, fingers=(0, 2, 3, 4, 5), dt=0.025, jitter=False, freeze=None):
     """Simulate a trial; obstacle = {joint: position the object stops that finger at}."""
     obstacle = obstacle or {}
     c = G.GraspController(6, list(fingers), thumb_abd_pos=100, names=NAMES)
@@ -29,6 +29,10 @@ def run(obstacle=None, rate=600.0, slip_at=None, fingers=(0, 2, 3, 4, 5), dt=0.0
             step = rate * dt
             pos[j] = goal if abs(goal - pos[j]) <= step else pos[j] + (step if goal > pos[j] else -step)
         actual = [int(round(p)) + (((int(t / dt)) % 3 - 1) if jitter else 0) for p in pos]
+        if freeze and freeze[0] <= t < freeze[1]:
+            actual = list(frozen)                 # the real L6 sometimes repeats a stale position while moving
+        else:
+            frozen = list(actual)
         new = c.update(t, actual)
         if new is not None:
             sent.append(new); cmds.append((t + 0.07, new))
@@ -66,6 +70,13 @@ class TestGrasp(unittest.TestCase):
         self.assertEqual(r["result"], "partial")
         _, r2, _ = run({2: 120, 3: 120}, fingers=(2, 3), slip_at=2.0)
         self.assertEqual(r2["result"], "held"); self.assertEqual(sorted(r2["slipped"]), ["Index", "Middle"])
+
+    def test_reporting_freeze_is_not_contact(self):
+        # seen on the real hand: positions repeat for ~75 ms mid-close; an empty hand must still be "no object"
+        c, r, _ = run({}, freeze=(1.05, 1.125))
+        self.assertEqual(r["result"], "no object")
+        c2, r2, _ = run({}, freeze=(1.05, 1.25))   # a freeze longer than STILL_S triggers a contact that is then cancelled
+        self.assertEqual(r2["result"], "no object"); self.assertGreaterEqual(r2["false_contacts_cancelled"], 1)
 
     def test_release_while_closing_is_aborted(self):
         c = G.GraspController(6, [2], names=NAMES); c.start(0.0)

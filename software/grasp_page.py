@@ -206,11 +206,12 @@ class GraspPage(QWidget):
                 w = csv.writer(f)
                 if new:
                     w.writerow(["n", "time", "result", "fingers", "detect_ms_last", "detect_ms_mean", "contacts",
-                                "closed_fully", "lost_contact", "hold_s", "speed", "torque", "thumb_preshape"])
+                                "closed_fully", "lost_contact", "hold_s", "speed", "torque", "thumb_preshape",
+                                "false_contacts_cancelled"])
                 w.writerow([rec["n"], rec["time"], rec["result"], " ".join(rec["fingers"]), rec["detect_ms_max"],
                             rec["detect_ms_mean"], "; ".join(f"{k}={v['pos']}@{v['t_ms']}ms" for k, v in rec["contacts"].items()),
                             " ".join(rec["closed_fully"]), " ".join(rec["slipped"]), rec["hold_s"], rec["speed"],
-                            rec["torque"], rec["thumb_preshape"]])
+                            rec["torque"], rec["thumb_preshape"], rec.get("false_contacts_cancelled", 0)])
             self.saved_lbl.setText(f"Saved to {os.path.basename(self.csv_path)}")
         except Exception as e:
             self.saved_lbl.setText(f"Save failed: {e}")

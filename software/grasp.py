@@ -12,12 +12,13 @@ from typing import Dict, List, Optional
 
 THUMB_ABD = 1
 ERR_MIN = 20           # a stopped finger at least this far short of its target is "in contact"
-STILL_COUNTS = 2       # ... "stopped" = moved at most this much over the last STILL_N samples (±2 is the rest jitter)
-STILL_N = 3            # (3 samples ≈ 75 ms at 40 Hz)
+STILL_COUNTS = 2       # ... "stopped" = moved at most this much over the last STILL_S (±2 is the rest jitter)
+STILL_S = 0.15         # longer than the real L6's reporting freezes (it repeats a stale position for up to ~75 ms while moving)
 MIN_MOVE_S = 0.15      # ignore the first 150 ms after the close command (the hand needs ~70 ms to start moving)
 CLOSED_END = 12        # a finger at or below this has closed fully: no object in its way (thumb abduction stops at 9)
 SQUEEZE = 8            # hold target = contact position − SQUEEZE: a light, steady grip
 LOST = 2               # a held finger within this many counts of its hold target meets no resistance: the object is gone
+CONFIRM_S = 0.25       # a contact must survive this long (finger stays put after re-targeting) before the grasp counts as held
 PRESHAPE_S = 0.8       # time allowed for the thumb to swing to its preshape before the fingers close
 TIMEOUT_S = 4.0        # give up waiting for the fingers after this long
 
@@ -33,7 +34,9 @@ class GraspController:
 
     def reset_trial(self):
         self.pose: List[int] = [255] * self.n
-        self.hist: Dict[int, List[int]] = {j: [] for j in self.fingers}
+        self.hist: Dict[int, List] = {j: [] for j in self.fingers}     # (t, position) while closing
+        self.false_contacts = 0
+        self.t_last_contact = None
         self.contact: Dict[int, Dict] = {}
         self.reached: List[int] = []
         self.slipped: List[int] = []
@@ -58,22 +61,30 @@ class GraspController:
             return None
         if self.state == "closing":
             changed = False
+            for j in list(self.contact):
+                # a "contact" that then moves on past its hold point was not touching anything (e.g. a reporting
+                # freeze): cancel it and keep closing
+                if int(actual[j]) <= self.pose[j] + LOST:
+                    del self.contact[j]; self.hist[j] = []
+                    self.pose[j] = 0; self.false_contacts += 1; changed = True
             for j in self.fingers:
                 if j in self.contact or j in self.reached:
                     continue
-                a = int(actual[j]); h = self.hist[j]; h.append(a)
+                a = int(actual[j]); h = self.hist[j]; h.append((t, a))
                 if a <= CLOSED_END:
                     self.reached.append(j)                    # closed fully: nothing to hold for this finger
                     continue
-                if t - self.t_close < MIN_MOVE_S or len(h) < STILL_N:
+                if t - self.t_close < MIN_MOVE_S or t - h[0][0] < STILL_S:
                     continue
-                recent = h[-STILL_N:]
-                if a - self.pose[j] >= ERR_MIN and max(recent) - min(recent) <= STILL_COUNTS and h[0] - a > STILL_COUNTS:
+                recent = [p for (tt, p) in h if tt >= t - STILL_S]
+                if a - self.pose[j] >= ERR_MIN and max(recent) - min(recent) <= STILL_COUNTS and h[0][1] - a > STILL_COUNTS:
                     # stopped well short of the target after having moved: the finger is against the object
                     self.contact[j] = {"pos": a, "t_ms": round(1000 * (t - self.t_close))}
                     self.pose[j] = max(0, a - SQUEEZE)
+                    self.t_last_contact = t
                     changed = True
-            if len(self.contact) + len(self.reached) == len(self.fingers) or t - self.t_close >= TIMEOUT_S:
+            confirmed = self.t_last_contact is None or t - self.t_last_contact >= CONFIRM_S
+            if (len(self.contact) + len(self.reached) == len(self.fingers) and confirmed) or t - self.t_close >= TIMEOUT_S:
                 self.state = "holding"; self.t_hold = t
             return list(self.pose) if changed else None
         if self.state == "holding":
@@ -109,4 +120,5 @@ class GraspController:
             "detect_ms_max": max(times) if times else None,     # until the last finger found the object
             "detect_ms_mean": round(sum(times) / len(times)) if times else None,
             "hold_s": None if self.t_hold is None else round(t - self.t_hold, 2),
+            "false_contacts_cancelled": self.false_contacts,
         }
