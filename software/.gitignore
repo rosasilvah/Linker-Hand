@@ -10,3 +10,6 @@ models/tracking_calib*.json
 .vscode/
 .idea/
 *.swp
+
+# Evaluation recordings (CSV + JSON written by the Evaluation tab)
+recordings/

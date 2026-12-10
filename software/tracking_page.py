@@ -193,6 +193,7 @@ class CameraWorker(QThread):
 class TrackingPage(QWidget):
     """set_actual(pos) is called by the main window during status polling; the drive_pose signal is connected to apply_tracked_pose by the main window."""
     drive_pose = pyqtSignal(list)
+    values_seen = pyqtSignal(list, float)     # every tracker result (values 0–255, jitter σ), for the evaluation recorder
 
     def __init__(self, cfg: dict, model_dir: str, make_hand3d, log, parent=None):
         super().__init__(parent)
@@ -398,6 +399,7 @@ class TrackingPage(QWidget):
     def on_values(self, res: dict):
         vals = res["values"]
         self.last_values = vals
+        self.values_seen.emit(list(vals), float(res.get("sigma", 0.0)))
         for i, v in enumerate(vals[:6]):
             self.bars_t[i].setValue(v); self.lbl_t[i].setText(str(v))
         ang = res.get("angles", {})
