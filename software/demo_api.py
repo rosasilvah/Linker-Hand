@@ -51,10 +51,17 @@ class DemoL6Hand:
     # ---------------- Simulation ----------------
     def _step(self):
         now = time.time()
-        dt = max(0.0, now - self._t_last)
-        self._t_last = now
+        # A command takes effect CMD_LATENCY_S after it was sent, which is usually between two calls:
+        # integrate up to that instant with the old target, then switch, so motion starts exactly on time.
         while self._pending and now - self._pending[0][0] >= CMD_LATENCY_S:
+            t_act = self._pending[0][0] + CMD_LATENCY_S
+            self._advance(max(0.0, t_act - self._t_last))
+            self._t_last = max(self._t_last, t_act)
             self.target = list(self._pending.pop(0)[1])
+        self._advance(max(0.0, now - self._t_last))
+        self._t_last = now
+
+    def _advance(self, dt: float):
         for i in range(JOINTS):
             sp = self.speed_set[i] if self.speed_set and i < len(self.speed_set) else 0
             tq = self.torque_set[i] if self.torque_set and i < len(self.torque_set) else 0

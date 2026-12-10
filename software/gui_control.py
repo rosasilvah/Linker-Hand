@@ -15,6 +15,7 @@ import os, sys
 sys.dont_write_bytecode = True   # do not write __pycache__ into the official SDK submodule
 import time, json
 import threading
+from dataclasses import replace
 from typing import List, Dict, Optional
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QObject
 from PyQt5.QtWidgets import (
@@ -56,6 +57,8 @@ from config.constants import _HAND_CONFIGS
 from sdk_names import joint_en, preset_en, group_en
 from hand3d_view import Hand3DView, find_urdf, HAS_GL
 from tracking_page import TrackingPage
+from motion_capture import MotionCapturePage
+from eval_recorder import SessionRecorder, compute_metrics, summary_lines
 from PyQt5.QtWidgets import QStackedWidget, QButtonGroup
 from LinkerHand.linker_hand_api import LinkerHandApi
 from LinkerHand.utils.color_msg import ColorMsg
@@ -73,6 +76,11 @@ POLL_MS = 100                 # status polling period, ms
 PUBLISH_MIN_MS = 30           # minimum position send interval, ms
 KEEPALIVE_MS = 500            # keepalive send interval when position is unchanged, ms
 BUS_STAT_MS = 1000            # link stats refresh period, ms
+EVAL_POLL_MS = 25             # sampling period while recording (40 Hz, under the 50 Hz guidance). Sampling runs in its own thread:
+                              # on the GUI thread a real-hand poll (~16 ms) plus redraws only managed one sample per ~85 ms
+STEP_TEST = [("open", 255), ("half", 128)] * 3 + [("open", 255)]   # automatic step test: pose, value for every joint
+STEP_HOLD_MS = 1200           # hold time of each step-test pose
+RECORDINGS_DIR = os.path.join(current_dir, "recordings")
 
 FRAME_NAMES_EN = {
     0x01: "Joint position", 0x02: "Torque limit A", 0x03: "Torque limit B", 0x04: "Joint position B",
@@ -325,10 +333,17 @@ class HandApiManager(QObject):
         self._prev_rx_count = 0
         self._prev_rx_t = 0.0
         self.online = False
+        self.poll_ms = POLL_MS                       # display polling period (GUI thread)
+        self._sampler: Optional[threading.Thread] = None   # evaluation sampler thread (only while recording)
+        self._sampler_stop = threading.Event()
+        self._sample_lock = threading.Lock()
+        self._samples: List[Dict] = []
+        self._sampler_latest: Optional[Dict] = None
         self._init_linker_hand_type()
         self.init_api()
 
-        self.poll_timer = QTimer(self); self.poll_timer.timeout.connect(self.poll_state); self.poll_timer.start(POLL_MS)
+        self.poll_timer = QTimer(self); self.poll_timer.setTimerType(Qt.PreciseTimer)   # coarse timers may fire up to 5% early
+        self.poll_timer.timeout.connect(self.poll_state); self.poll_timer.start(POLL_MS)
         self.bus_timer = QTimer(self); self.bus_timer.timeout.connect(self.poll_bus_stats); self.bus_timer.start(BUS_STAT_MS)
         self.matrix_timer = QTimer(self); self.matrix_timer.timeout.connect(self.update_matrix_data); self.matrix_timer.start(500)
 
@@ -379,21 +394,21 @@ class HandApiManager(QObject):
         if not self.api:
             return
         try:
-            hand = self.api.hand
-            self._poll_n = getattr(self, "_poll_n", 0) + 1
-            if hasattr(hand, "request_extras") and self.online and self._poll_n % 20 == 0:
-                hand.request_extras()
-            if hasattr(hand, "get_all_status"):
-                snap = hand.get_all_status()
+            if self._sampler is not None:
+                with self._sample_lock:
+                    latest = self._sampler_latest
+                if latest is None:
+                    return
+                snap = dict(latest)                  # the sampler thread is talking to the hand; just display its latest reading
             else:
-                snap = {"position": list(self.api.get_state() or []), "last_frames": {}, "rx_count": 0}
+                snap = self._read_status()
             now = time.time()
             last_rx = snap.get("last_rx_time", 0.0)
             was_online = self.online
             self.online = bool(last_rx) and (now - last_rx) < 1.0
             snap["online"] = self.online
             # Poll less often while offline (fewer un-ACKed frames, avoids a prolonged adapter bus-off); return to the normal rate on recovery
-            want = POLL_MS if self.online else 1000
+            want = self.poll_ms if self.online else 1000
             if self.poll_timer.interval() != want:
                 self.poll_timer.setInterval(want)
             if was_online and not self.online and sys.platform != "linux":
@@ -405,10 +420,71 @@ class HandApiManager(QObject):
             elif not was_online and self.online:
                 self.status_updated.emit("info", "Hand is replying again")
             snap["tx_count"] = self.tx_count
-            snap["target"] = list(self.last_positions) if self.last_positions else None
+            if "target" not in snap:
+                snap["target"] = list(self.last_positions) if self.last_positions else None
+                snap["target_time"] = self.last_publish_time
             self.state_updated.emit(snap)
         except Exception as e:
             self.status_updated.emit("error", "State read failed" + f": {e}")
+
+    def _read_status(self) -> Dict:
+        """One status read from the hand (GUI thread when idle, sampler thread while recording)."""
+        hand = self.api.hand
+        # extended queries every 2 s regardless of the polling rate
+        if hasattr(hand, "request_extras") and self.online and time.time() - getattr(self, "_extras_t", 0.0) >= 2.0:
+            self._extras_t = time.time()
+            hand.request_extras()
+        if hasattr(hand, "get_all_status"):
+            snap = hand.get_all_status()
+        else:
+            snap = {"position": list(self.api.get_state() or []), "last_frames": {}, "rx_count": 0}
+        snap["target"] = list(self.last_positions) if self.last_positions else None
+        snap["target_time"] = self.last_publish_time   # when that target was sent (used by the evaluation tab)
+        return snap
+
+    # ---------------- Evaluation sampler ----------------
+    def start_sampling(self, period_ms: int):
+        """Read the hand at a fixed rate in a background thread; the GUI drains the readings with take_samples()."""
+        if self._sampler is not None or not self.api:
+            return
+        with self._sample_lock:
+            self._samples = []; self._sampler_latest = None
+        self._sampler_stop.clear()
+        self._sampler = threading.Thread(target=self._sample_loop, args=(period_ms / 1000.0,), daemon=True, name="eval-sampler")
+        self._sampler.start()
+
+    def stop_sampling(self):
+        if self._sampler is None:
+            return
+        self._sampler_stop.set()
+        self._sampler.join(timeout=1.0)
+        self._sampler = None
+
+    def take_samples(self) -> List[Dict]:
+        with self._sample_lock:
+            out, self._samples = self._samples, []
+        return out
+
+    def _sample_loop(self, period: float):
+        min_gap = 0.020                              # hard floor between two queries: the README's 50 Hz limit
+        nxt = time.perf_counter()
+        while not self._sampler_stop.is_set():
+            t_start = time.perf_counter()
+            try:
+                snap = self._read_status()
+                snap["online"] = bool(snap.get("last_rx_time")) and time.time() - snap["last_rx_time"] < 1.0
+                with self._sample_lock:
+                    self._samples.append(snap); self._sampler_latest = snap
+            except Exception as e:                   # keep sampling; the GUI thread reports errors on its own polls
+                with self._sample_lock:
+                    self._sampler_latest = None
+                self._sampler_error = str(e)
+            # keep a 40 Hz schedule on average, but never query sooner than 20 ms after the previous query
+            nxt = max(nxt + period, t_start + min_gap)
+            now = time.perf_counter()
+            if nxt < now - period:
+                nxt = now                            # fell far behind: restart the schedule instead of bursting
+            self._sampler_stop.wait(max(0.0, nxt - now))
 
     def poll_bus_stats(self):
         stats = {}
@@ -490,6 +566,7 @@ class HandApiManager(QObject):
             self.status_updated.emit("error", "Torque set failed" + f": {e}")
 
     def shutdown(self):
+        self.stop_sampling()
         for t in (self.poll_timer, self.bus_timer, self.matrix_timer):
             if t.isActive():
                 t.stop()
@@ -597,6 +674,20 @@ class HandControlGUI(QWidget):
         self.hand_joint = api_manager.hand_joint
         self.hand_type = api_manager.hand_type
         self.hand_config = _HAND_CONFIGS[self.hand_joint]
+        if self.hand_joint == "L6":
+            # The bundled L6 example config has ring/pinky reversed relative to the SDK's
+            # get_finger_order() and the hardware position/status arrays.
+            corrected_presets = {
+                name: (list(pose[:4]) + [pose[5], pose[4]] if len(pose) == 6 else list(pose))
+                for name, pose in (self.hand_config.preset_actions or {}).items()
+            }
+            self.hand_config = replace(
+                self.hand_config,
+                joint_names_en=["thumb_cmc_pitch", "thumb_cmc_yaw", "index_mcp_pitch",
+                                "middle_mcp_pitch", "ring_mcp_pitch", "pinky_mcp_pitch"],
+                joint_names=["大拇指弯曲", "大拇指横摆", "食指弯曲", "中指弯曲", "无名指弯曲", "小拇指弯曲"],
+                preset_actions=corrected_presets,
+            )
         self.joint_names = list(self.hand_config.joint_names)
         self.n_joints = len(self.joint_names)
 
@@ -609,6 +700,10 @@ class HandControlGUI(QWidget):
         self.last_snapshot: Dict = {}
         self._pose_dirty = True
         self.hand3d = None
+        self.eval_names = [joint_en(n) for n in self.joint_names]   # English joint names for CSV headers / metrics
+        self.recorder = SessionRecorder(self.eval_names)
+        self.step_timer: Optional[QTimer] = None
+        self.step_index = 0
 
         api_manager.status_updated.connect(self.log)
         api_manager.matrix_data_updated.connect(self.update_matrix_display)
@@ -641,7 +736,8 @@ class HandControlGUI(QWidget):
         # ---- Page 0: manual control ----
         manual = QWidget(); ml = QVBoxLayout(manual); ml.setContentsMargins(0, 0, 0, 0); ml.setSpacing(12)
         splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(self.build_joint_panel())
+        self.joint_panel = self.build_joint_panel()
+        splitter.addWidget(self.joint_panel)
         mid = QSplitter(Qt.Vertical)
         mid.addWidget(self.build_model_panel())
         mid.addWidget(self.build_preset_panel())
@@ -650,16 +746,35 @@ class HandControlGUI(QWidget):
         splitter.addWidget(self.build_monitor_panel())
         splitter.setSizes([480, 460, 500])
         ml.addWidget(splitter, 1)
-        ml.addWidget(self.build_pose_bar())
+        self.pose_bar = self.build_pose_bar()
+        ml.addWidget(self.pose_bar)
 
         # ---- Page 1: hand tracking ----
         self.tracking_page = TrackingPage(self.api_manager.cfg, os.path.join(current_dir, "models"),
                                           self._make_hand3d, self.log)
         self.tracking_page.drive_pose.connect(self.apply_tracked_pose)
+        self.tracking_page.values_seen.connect(self.recorder.set_tracking)
+
+        # Reuse the 3D model's URDF limits to express targets in degrees.
+        model = getattr(self.hand3d, "model", None)
+        # Resolve URDF metadata by SDK joint name; the SDK/URDF order is ring before pinky.
+        sdk_joint_names = getattr(self.hand_config, "joint_names_en", None) or []
+        aliases = {"thumb_cmc_yaw": "thumb_cmc_roll"}
+        joint_model = []
+        for short_name in sdk_joint_names[:self.n_joints]:
+            urdf_name = model.find_joint(aliases.get(short_name, short_name)) if model else None
+            joint_model.append(model.joints.get(urdf_name) if model and urdf_name else None)
+        if len(joint_model) != self.n_joints:
+            joint_model = [None] * self.n_joints
+        self.motion_capture_page = MotionCapturePage(self.joint_names, joint_model,
+                                                    demo=self.api_manager.demo)
+        self.motion_capture_page.command_pose.connect(lambda pose: self.apply_pose(pose, "Motion capture"))
+        self.motion_capture_page.set_speed.connect(self.api_manager.publish_speed)
 
         self.pages = QStackedWidget()
         self.pages.addWidget(manual)
         self.pages.addWidget(self.tracking_page)
+        self.pages.addWidget(self.motion_capture_page)
         root.addWidget(self.pages, 1)
         self.page_group.buttonClicked.connect(lambda b: self.pages.setCurrentIndex(self.page_group.id(b)))
 
@@ -677,7 +792,7 @@ class HandControlGUI(QWidget):
         seg = QFrame(); seg.setObjectName("Segment")
         sl = QHBoxLayout(seg); sl.setContentsMargins(3, 3, 3, 3); sl.setSpacing(2)
         self.page_group = QButtonGroup(self); self.page_group.setExclusive(True)
-        for i, en in enumerate(("Manual", "Hand tracking")):
+        for i, en in enumerate(("Manual", "Hand tracking", "Motion capture")):
             b = QPushButton(); b.setObjectName("PageBtn"); b.setCheckable(True); b.setChecked(i == 0); b.setText(en)
             self.page_group.addButton(b, i); sl.addWidget(b)
         lay.addWidget(seg)
@@ -708,11 +823,15 @@ class HandControlGUI(QWidget):
                     return
             except Exception:
                 pass
-        for t in (self.cycle_timer, self.playback_timer, self.publish_timer):
+        if self.recorder.active:
+            self.stop_recording()                    # keep what was recorded
+        for t in (self.cycle_timer, self.playback_timer, self.publish_timer, self.step_timer):
             if t and t.isActive():
                 t.stop()
         if getattr(self, "tracking_page", None) is not None:
             self.tracking_page.shutdown()
+        if getattr(self, "motion_capture_page", None) is not None:
+            self.motion_capture_page.shutdown()
         self.api_manager.shutdown()
         args = [a for a in sys.argv[1:] if a != "--demo"]
         os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + args)
@@ -782,8 +901,8 @@ class HandControlGUI(QWidget):
 
     def apply_tracked_pose(self, positions):
         """Tracking-page send: update sliders (without per-slider signals) and send immediately"""
-        if len(positions) != self.n_joints:
-            return
+        if len(positions) != self.n_joints or self.step_timer is not None:
+            return                                   # the step test owns the hand while it runs
         for r, p in zip(self.rows, positions):
             r.set_value(p, emit=False)
         self.refresh_pose_line()
@@ -815,7 +934,7 @@ class HandControlGUI(QWidget):
     def build_preset_panel(self):
         panel = QWidget(); lay = QVBoxLayout(panel); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(10)
 
-        grp = QGroupBox(); grp.setTitle("Preset gestures")
+        grp = QGroupBox(); grp.setTitle("Preset gestures"); self.preset_group = grp
         glay = QVBoxLayout(grp)
         scroll = QScrollArea(); scroll.setWidgetResizable(True)
         inner = QWidget(); ilay = QVBoxLayout(inner); ilay.setContentsMargins(0, 0, 0, 0); ilay.setSpacing(8)
@@ -849,6 +968,7 @@ class HandControlGUI(QWidget):
         cl.addWidget(self.rec_list, 1, 0, 1, 4)
         b_rec = QPushButton(); b_rec.setText("Record pose"); b_rec.clicked.connect(self.record_pose)
         b_play = QPushButton(); b_play.setText("Replay"); b_play.setProperty("category", "action"); b_play.clicked.connect(self.play_recorded)
+        self.play_button = b_play
         b_del = QPushButton(); b_del.setText("Delete"); b_del.clicked.connect(self.delete_recorded)
         b_clr = QPushButton(); b_clr.setText("Clear"); b_clr.setProperty("category", "danger"); b_clr.clicked.connect(lambda: (self.recorded_poses.clear(), self.rec_list.clear()))
         cl.addWidget(b_rec, 2, 0); cl.addWidget(b_play, 2, 1); cl.addWidget(b_del, 2, 2); cl.addWidget(b_clr, 2, 3)
@@ -893,6 +1013,7 @@ class HandControlGUI(QWidget):
         add_tab(self.build_tab_state(), "Live status")
         add_tab(self.build_tab_frames(), "Frames")
         add_tab(self.build_tab_sysinfo(), "System")
+        add_tab(self.build_tab_eval(), "Evaluation")
         if self.api_manager.is_touch:
             w = QWidget(); l = QVBoxLayout(w); self.matrix_display = MatrixDisplayWidget(); l.addWidget(self.matrix_display); l.addStretch()
             add_tab(w, "Touch map")
@@ -976,6 +1097,191 @@ class HandControlGUI(QWidget):
         l.addWidget(note); l.addStretch()
         return w
 
+    def build_tab_eval(self):
+        w = QWidget(); l = QVBoxLayout(w); l.setSpacing(8)
+        btns = QHBoxLayout(); btns.setSpacing(8)
+        self.btn_rec = QPushButton("Start recording"); self.btn_rec.setProperty("category", "primary")
+        self.btn_rec.setToolTip("Samples target and measured position at 40 Hz in the background (plus tracked values when tracking drives the hand); stop to analyse and save a CSV")
+        self.btn_rec.clicked.connect(self.toggle_recording)
+        self.btn_step = QPushButton("Step test"); self.btn_step.setProperty("category", "action")
+        self.btn_step.setToolTip("Records while moving every joint open → half → open three times, for a clean latency measurement")
+        self.btn_step.clicked.connect(self.start_step_test)
+        b_dir = QPushButton("Open folder"); b_dir.clicked.connect(self.open_recordings_dir)
+        btns.addWidget(self.btn_rec); btns.addWidget(self.btn_step); btns.addWidget(b_dir); btns.addStretch()
+        l.addLayout(btns)
+        self.eval_status = QLabel("Not recording"); self.eval_status.setObjectName("Muted")
+        l.addWidget(self.eval_status)
+        self.eval_summary = QLabel("Record a session (manual, preset cycling or hand tracking), or run the step test.")
+        self.eval_summary.setWordWrap(True); self.eval_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        l.addWidget(self.eval_summary)
+        self.eval_table = QTableWidget(self.n_joints, 5)
+        self.eval_table.setHorizontalHeaderLabels(["Joint", "RMS err", "Max err", "Lag", "Onset"])
+        self.eval_table.verticalHeader().setVisible(False)
+        self.eval_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.eval_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.eval_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.eval_table.setSelectionMode(QAbstractItemView.NoSelection); self.eval_table.setAlternatingRowColors(True); self.eval_table.setShowGrid(False)
+        for i, n in enumerate(self.joint_names):
+            it0 = QTableWidgetItem(joint_en(n)); self.eval_table.setItem(i, 0, it0)
+            for c in range(1, 5):
+                it = QTableWidgetItem("--"); it.setTextAlignment(Qt.AlignCenter); self.eval_table.setItem(i, c, it)
+        self.eval_table.setFixedHeight(40 + 32 * self.n_joints)
+        l.addWidget(self.eval_table)
+        note = QLabel("Following error in counts (0–255 = full stroke; includes the transient after each step). "
+                      "Lag = delay that best aligns the measured position with the command "
+                      "(includes the time to travel); onset = command → joint starts moving, timed for steps of ≥ 20 counts from rest "
+                      "(step test, presets, manual moves; not continuous tracking). "
+                      "Joints whose target moved < 20 counts are shown as \"not moved\". Files go to recordings/ (CSV + JSON); "
+                      "re-analyse offline with: python3 eval_recorder.py <file.csv>")
+        note.setObjectName("Muted"); note.setWordWrap(True)
+        l.addWidget(note); l.addStretch()
+        self.eval_tick = QTimer(self); self.eval_tick.setInterval(500); self.eval_tick.timeout.connect(self._update_eval_status)
+        return w
+
+    # ---- evaluation recording ----
+    def _record_source(self) -> str:
+        tp = getattr(self, "tracking_page", None)
+        if tp is not None and tp.chk_drive.isChecked():
+            return "tracking"
+        if self.step_timer is not None:
+            return "step_test"
+        if (self.cycle_timer and self.cycle_timer.isActive()) or (self.playback_timer and self.playback_timer.isActive()):
+            return "preset"
+        return "manual"
+
+    def toggle_recording(self):
+        if self.recorder.active:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        self.recorder.start()
+        self.api_manager.start_sampling(EVAL_POLL_MS)
+        self.btn_rec.setText("Stop && analyse"); self.btn_rec.setProperty("category", "danger")
+        self.btn_rec.style().unpolish(self.btn_rec); self.btn_rec.style().polish(self.btn_rec)
+        self.btn_step.setEnabled(False)
+        self.eval_tick.start(); self._update_eval_status()
+        self.log("info", f"Evaluation recording started (hand sampled at {1000 // EVAL_POLL_MS} Hz in the background)")
+
+    def stop_recording(self):
+        self.api_manager.stop_sampling()
+        self._drain_samples()
+        self.recorder.stop()
+        self.eval_tick.stop()
+        self.btn_rec.setText("Start recording"); self.btn_rec.setProperty("category", "primary")
+        self.btn_rec.style().unpolish(self.btn_rec); self.btn_rec.style().polish(self.btn_rec)
+        self.btn_step.setEnabled(True)
+        if not self.recorder.samples:
+            self.eval_status.setText("Nothing recorded (no status replies from the hand)")
+            return
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        base = os.path.join(RECORDINGS_DIR, f"eval_{stamp}")
+        try:
+            self.recorder.save_csv(base + ".csv")    # save the raw data first, whatever happens in the analysis
+        except Exception as e:
+            self.eval_status.setText(f"Save failed: {e}")
+            self.log("error", f"Evaluation save failed: {e}")
+            return
+        try:
+            m = compute_metrics(self.eval_names, self.recorder.samples)
+            self.show_metrics(m)
+            meta = {"hand": f"{self.hand_type} {self.hand_joint}", "demo": bool(self.api_manager.demo),
+                    "sources": sorted({s["source"] for s in self.recorder.samples}),
+                    "speed_set": self.last_snapshot.get("speed_set"), "torque_set": self.last_snapshot.get("torque_set")}
+            with open(base + ".json", "w", encoding="utf-8") as f:
+                json.dump({"meta": meta, **m}, f, indent=1)
+            self.eval_status.setText(f"Saved {os.path.relpath(base, current_dir)}.csv / .json")
+            self.log("info", f"Evaluation saved: {base}.csv  |  " + "; ".join(summary_lines(m)))
+        except Exception as e:
+            self.eval_status.setText(f"Saved {os.path.relpath(base, current_dir)}.csv; analysis failed: {e}")
+            self.log("error", f"Evaluation analysis failed (raw CSV kept): {e}")
+
+    def _drain_samples(self):
+        """Move the sampler thread's readings into the recorder (GUI thread only)."""
+        src = self._record_source()
+        for sn in self.api_manager.take_samples():
+            pf = (sn.get("last_frames") or {}).get(1)        # (receive time, data) of the latest position frame
+            self.recorder.add_state(sn.get("target"), sn.get("position") or [], sn.get("online", False), src,
+                                    cmd_time=sn.get("target_time"), pos_time=pf[0] if pf else None)
+
+    def _update_eval_status(self):
+        n = len(self.recorder.samples)
+        dur = self.recorder.samples[-1]["t"] if n else 0.0
+        self.eval_status.setText(f"● Recording [{self._record_source()}]  {dur:.1f} s, {n} samples")
+
+    def show_metrics(self, m: Dict):
+        self.eval_summary.setText("\n".join(summary_lines(m)))
+        for i, n in enumerate(self.eval_names):
+            j = m.get("joints", {}).get(n)
+            cells, tips = ["--"] * 4, [""] * 4
+            if j and not j["exercised"]:
+                cells = ["not moved"] * 4
+            elif j:
+                ons = j["onset_ms"]
+                cells = [str(j["rms_err"]), str(j["max_abs_err"]),
+                         "--" if j["lag_ms"] is None else f"{j['lag_ms']} ms",
+                         f"{sorted(ons)[len(ons) // 2]} ms" if ons else "--"]   # median: one late step should not dominate
+                tips = [f"{j['rms_err_pct']}% of full stroke", "", "",
+                        f"{len(ons)} steps: " + ", ".join(f"{x} ms" for x in ons) if ons else "no steps of ≥ 20 counts"]
+            for c, (v, tip) in enumerate(zip(cells, tips), start=1):
+                it = self.eval_table.item(i, c); it.setText(v); it.setToolTip(tip)
+
+    def start_step_test(self):
+        tp = getattr(self, "tracking_page", None)
+        if tp is not None and tp.chk_drive.isChecked():
+            QMessageBox.warning(self, "Tracking is driving the hand",
+                                "Untick \"Drive the robot hand\" on the Hand tracking page before running the step test.")
+            return
+        if self.cycle_timer and self.cycle_timer.isActive() or self.playback_timer and self.playback_timer.isActive():
+            self.on_stop_clicked()
+        self.start_recording()
+        self.btn_rec.setEnabled(False)
+        self._lock_controls(True)
+        self.step_index = 0
+        self.step_timer = QTimer(self); self.step_timer.timeout.connect(self._step_test_next)
+        self._step_test_next()
+        self.step_timer.start(STEP_HOLD_MS)
+        self.log("info", f"Step test: {len(STEP_TEST)} poses, {STEP_HOLD_MS} ms each (Stop all aborts)")
+
+    def _step_test_next(self):
+        if self.step_index >= len(STEP_TEST):
+            self._end_step_test()
+            return
+        name, v = STEP_TEST[self.step_index]
+        self.apply_pose([v] * self.n_joints, f"Step test {self.step_index + 1}/{len(STEP_TEST)} ({name})")
+        self.step_index += 1
+
+    def _end_step_test(self, aborted: bool = False):
+        if self.step_timer is not None:
+            self.step_timer.stop(); self.step_timer = None
+        self.btn_rec.setEnabled(True)
+        self._lock_controls(False)
+        if self.recorder.active:
+            self.stop_recording()
+        if aborted:
+            self.log("warning", "Step test aborted")
+
+    def _lock_controls(self, locked: bool):
+        """While the step test runs nothing else may command the hand: sliders, presets, cycling, replay, the pose bar
+        and tracking drive are disabled. Stop all stays enabled (it aborts the test)."""
+        for w in (self.joint_panel, self.preset_group, self.cycle_button, self.play_button, self.pose_bar):
+            w.setEnabled(not locked)
+        tp = getattr(self, "tracking_page", None)
+        if tp is not None:
+            tp.chk_drive.setEnabled(not locked)
+        mc = getattr(self, "motion_capture_page", None)
+        if mc is not None:
+            if locked:
+                mc.stop_capture("Stopped: the evaluation step test is driving the hand.")
+            mc.setEnabled(not locked)
+
+    def open_recordings_dir(self):
+        os.makedirs(RECORDINGS_DIR, exist_ok=True)
+        from PyQt5.QtGui import QDesktopServices
+        from PyQt5.QtCore import QUrl
+        QDesktopServices.openUrl(QUrl.fromLocalFile(RECORDINGS_DIR))
+
     def build_tab_log(self):
         w = QWidget(); l = QVBoxLayout(w)
         self.log_view = QTextEdit(); self.log_view.setObjectName("Log"); self.log_view.setReadOnly(True)
@@ -1058,6 +1364,8 @@ class HandControlGUI(QWidget):
             self.cycle_button.setText("Cycle presets"); self.reset_preset_buttons_color()
         if self.playback_timer and self.playback_timer.isActive():
             self.playback_timer.stop(); self.playback_timer = None; stopped = True
+        if self.step_timer is not None:
+            self._end_step_test(aborted=True); stopped = True
         self.log("warning", "Cycle/replay stopped" if stopped else "Nothing is running")
 
     def on_cycle_clicked(self):
@@ -1128,6 +1436,8 @@ class HandControlGUI(QWidget):
         self.last_snapshot = snap
         pos = snap.get("position") or []
         online = snap.get("online", False)
+        if self.recorder.active:
+            self._drain_samples()
         lat = snap.get("latency_ms", -1)
 
         if self.api_manager.demo and online:
@@ -1186,6 +1496,8 @@ class HandControlGUI(QWidget):
             self.hand3d.set_target(self.current_pose())
         if getattr(self, "tracking_page", None) is not None and pos:
             self.tracking_page.set_actual(pos)
+        if getattr(self, "motion_capture_page", None) is not None:
+            self.motion_capture_page.set_actual(pos, online=online)
 
     def update_frame_table(self, frames: Dict[int, tuple]):
         now = time.time()
@@ -1242,11 +1554,15 @@ class HandControlGUI(QWidget):
             cur.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, 200); cur.removeSelectedText()
 
     def closeEvent(self, event):
-        for t in (self.cycle_timer, self.playback_timer, self.publish_timer):
+        if self.recorder.active:
+            self.stop_recording()                    # keep what was recorded
+        for t in (self.cycle_timer, self.playback_timer, self.publish_timer, self.step_timer):
             if t and t.isActive():
                 t.stop()
         if getattr(self, "tracking_page", None) is not None:
             self.tracking_page.shutdown()
+        if getattr(self, "motion_capture_page", None) is not None:
+            self.motion_capture_page.shutdown()
         self.api_manager.shutdown()
         super().closeEvent(event)
 

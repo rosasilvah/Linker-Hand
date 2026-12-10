@@ -25,6 +25,13 @@ Rewritten on top of the official [`linkerhand-python-sdk`](https://github.com/li
 - Median + One-Euro filtering, output deadband / rate limit / direction consistency to suppress jitter
 - One click to stream tracking results to the robot hand in real time
 
+**Evaluation tab** (right-hand monitor panel)
+
+- **Start recording / Stop & analyse**: logs commanded target, measured position and, while hand tracking drives the hand, the tracked values and tracker σ. While recording, the hand is sampled at 40 Hz in a background thread (still under the 50 Hz limit above; the screen keeps its normal refresh), and each sample is stamped with the arrival time of its position frame
+- **Step test**: records while every joint goes open → half → open three times (1.2 s per pose) for a clean latency number; other controls are locked while it runs, **Stop all** aborts it
+- Per joint: RMS and max **following error** (counts; includes the transient after each step), **response lag** (delay that best aligns measured with commanded, includes travel time) and **motion onset** (command → joint starts moving, timed for steps from rest)
+- Each session is saved to `recordings/eval_<time>.csv` + `.json`; re-analyse offline with `python3 eval_recorder.py recordings/<file>.csv`
+
 **General**
 
 - **`--demo` hardware-free demo mode**: runs fully without a hand or CAN adapter. The simulated hand in `demo_api.py` is modeled on measured behavior of the real hand (command → motion start ≈ 70 ms, speed limit saturates at ≥175, does not move if speed/torque are zero after a power cycle), and the top bar shows "simulated hand (demo)"
@@ -104,6 +111,12 @@ python3 gui_control.py --demo        # no hand / no adapter: simulated-hand demo
 ```
 
 Configuration is in [`hand_config.yaml`](hand_config.yaml): left/right hand, model, CAN interface, startup speed/torque, camera address, tracking backend and filter parameters.
+
+### Evaluation
+
+Open the **Evaluation** tab on the manual page. Run **Step test** for the hand's command → motion-start latency, or press **Start recording**, then drive the hand (sliders, presets, or hand tracking), then **Stop & analyse**. In `--demo` the step test reports a motion onset of ≈ 70 ms, the latency built into the simulated hand. That is a sanity check of the code only: the simulated hand moves exactly as the estimator assumes, so the number that matters is the one measured on the real hand.
+
+Onset times use the exact send time of each command and the arrival time of each position frame; the start of motion is placed between the two samples around it (25 ms apart) using the joint's travel rate. Steps taken while a joint is still moving, or across a gap in the hand's replies, are not timed. Tests: `python3 -m unittest discover tests`.
 
 ### Hand tracking
 
