@@ -5,7 +5,7 @@ can: can0              # Linux: SocketCAN interface (see tools/can0_restart.sh);
 modbus: "None"         # RS-485 mode: /dev/ttyUSB0, otherwise "None"
 touch: false           # whether tactile sensors are fitted
 speed: 230             # speed sent automatically on startup (0-255); use a higher value for tracking
-torque: 200            # torque limit sent automatically on startup (0-255)
+torque: 150            # torque limit sent automatically on startup (the app caps it at 150, see MAX_TORQUE)
 urdf_dir: ""          # leave empty to auto-detect (third_party/linkerhand-urdf or ../ecosystem/linkerhand-urdf)
 
 # ---- Hand tracking (local camera / Windows stream -> MediaPipe) ----

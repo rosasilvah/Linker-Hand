@@ -83,6 +83,16 @@ EVAL_POLL_MS = 25             # sampling period while recording (40 Hz, under th
 STEP_TEST = [("open", 255), ("half", 128)] * 3 + [("open", 255)]   # automatic step test: pose, value for every joint
 STEP_HOLD_MS = 1200           # hold time of each step-test pose
 FINGER_HOLD_MS = {50: 2500, 255: 1300}   # finger test: hold per close / open move, by speed setting (slow moves take longer)
+# ---- Safety (added after the 2026-12-10 incident: a test drove thumb abduction into its mechanical stop) ----
+# Measured on the real L6: thumb abduction physically stops at ~9 and thumb flex at ~5, so a target of 0 makes those
+# motors push against the stop (stall) for as long as the command stands. Every command is clamped to this range.
+SAFE_MIN = [10, 15, 5, 5, 5, 5]   # thumb flex, thumb abduction, index, middle, ring, pinky
+SAFE_MAX = 250
+STALL_ERR = 5                 # a joint this far from its target (rest jitter is ±2; today's stall was an error of 9) ...
+STALL_STILL = 2               # ... that moved at most this much ...
+STALL_S = 0.5                 # ... for this long (and whose target is older than this) is stalled: re-target it to where it is
+TEST_TORQUE = 150             # torque limit used by the step test / finger test (slides: <= 200 while developing)
+MAX_TORQUE = 150              # hard cap on any torque limit sent from this app
 DEMO_OBJECT = {0: 150, 2: 120, 3: 115, 4: 120, 5: 135}   # demo only: where a simulated soft object stops each finger
 RECORDINGS_DIR = os.path.join(current_dir, "recordings")
 
@@ -338,6 +348,8 @@ class HandApiManager(QObject):
         self._prev_rx_t = 0.0
         self.online = False
         self.poll_ms = POLL_MS                       # display polling period (GUI thread)
+        self.joint_change_time: List[float] = []     # per joint: when its commanded value last changed (stall guard)
+        self.stall_cap: Dict[int, int] = {}          # joint -> lowest value it may be commanded to after a stall
         self._sampler: Optional[threading.Thread] = None   # evaluation sampler thread (only while recording)
         self._sampler_stop = threading.Event()
         self._sample_lock = threading.Lock()
@@ -539,9 +551,27 @@ class HandApiManager(QObject):
             pass
 
     # ---------------- Sending ----------------
+    def safe_pose(self, positions: List[int]) -> List[int]:
+        """Clamp every joint into the range it can reach without pushing against a mechanical stop, and below no
+        stall cap: after the stall guard fired on a joint it may not be commanded further closed than where it stuck,
+        until a command opens it again (≥ cap + 5), which clears the cap."""
+        out = []
+        for i, p in enumerate(positions):
+            lo = SAFE_MIN[i] if i < len(SAFE_MIN) else 0
+            v = max(lo, min(SAFE_MAX, int(p)))
+            cap = self.stall_cap.get(i)
+            if cap is not None:
+                if v >= cap + 5:
+                    del self.stall_cap[i]
+                else:
+                    v = max(v, cap)
+            out.append(v)
+        return out
+
     def publish_joint_state(self, positions: List[int], force=False) -> bool:
         if not self.api:
             return False
+        positions = self.safe_pose(positions)       # last line of defence: no command reaches a hard stop
         now = time.time()
         changed = positions != self.last_positions
         if not force and not changed and (now - self.last_publish_time) * 1000 < KEEPALIVE_MS:
@@ -552,6 +582,14 @@ class HandApiManager(QObject):
             self.api.finger_move(list(positions))
             self.tx_count += 1
             self.last_publish_time = now
+            if changed:
+                self.last_change_time = now          # keepalive re-sends do not count: used by the stall guard
+                old = self.last_positions or []
+                if len(self.joint_change_time) != len(positions):
+                    self.joint_change_time = [now] * len(positions)
+                for j, v in enumerate(positions):
+                    if j >= len(old) or old[j] != v:
+                        self.joint_change_time[j] = now
             self.last_positions = list(positions)
             return True
         except Exception as e:
@@ -572,6 +610,7 @@ class HandApiManager(QObject):
 
     def publish_torque(self, val: int):
         try:
+            val = max(0, min(MAX_TORQUE, int(val)))
             vals = [val] * self._joint_len()
             self.api.set_torque(vals)
             self.status_updated.emit("info", "Torque limit sent" + f" {vals}" + " (readback on the Live status tab)")
@@ -728,7 +767,7 @@ class HandControlGUI(QWidget):
         self.init_ui()
 
         self.publish_timer = QTimer(self); self.publish_timer.setInterval(PUBLISH_MIN_MS)
-        self.publish_timer.timeout.connect(self.publish_joint_state); self.publish_timer.start()
+        self.publish_timer.timeout.connect(self.publish_joint_state)   # started with the speed/torque defaults
         # After a hand power cycle the speed/torque limits reset to 0 (no joint moves), so send them once at startup
         QTimer.singleShot(800, self.apply_speed_torque_defaults)
         self.log("info", f"UI ready: {self.hand_type} {self.hand_joint}, {self.n_joints} active joints, ID 0x{self.api_manager.hand_id:02X}")
@@ -799,10 +838,11 @@ class HandControlGUI(QWidget):
         self.grasp_page.send_pose.connect(lambda pose, label: self.apply_pose(pose, label))
         self.grasp_page.set_speed.connect(self.api_manager.publish_speed)
         self.grasp_page.set_torque.connect(self.api_manager.publish_torque)
+        self.grasp_page.allowed = self._grasp_allowed
         self.grasp_page.trial_started.connect(self._grasp_started)
         self.grasp_page.trial_finished.connect(self._grasp_finished)
         self.grasp_page.demo_object.connect(self._set_demo_object)
-        self._set_demo_object(self.api_manager.demo)
+        self._set_demo_object(False)                  # off until ticked on the Grasp & hold page
         self.pages.addWidget(self.grasp_page)
         root.addWidget(self.pages, 1)
         self.page_group.buttonClicked.connect(lambda b: self.pages.setCurrentIndex(self.page_group.id(b)))
@@ -843,6 +883,7 @@ class HandControlGUI(QWidget):
 
     def reconnect_hardware(self):
         """Relaunch this program without --demo so it opens the real hand (simplest way to rebuild every page)."""
+        self.on_stop_clicked()
         if sys.platform == "darwin":
             try:
                 from can_port import list_slcan_ports
@@ -900,6 +941,7 @@ class HandControlGUI(QWidget):
         ql = QGridLayout(quick); ql.setHorizontalSpacing(8)
         self.speed_slider, self.speed_lbl = self._mk_setting_row(ql, 0, "Speed", self.api_manager.default_speed, self.api_manager.publish_speed)
         self.torque_slider, self.torque_lbl = self._mk_setting_row(ql, 1, "Torque", self.api_manager.default_torque, self.api_manager.publish_torque)
+        self.torque_slider.setMaximum(MAX_TORQUE)     # the app never sends more than MAX_TORQUE
         self.speed_rb = QLabel("readback --"); self.speed_rb.setObjectName("Muted")
         self.torque_rb = QLabel("readback --"); self.torque_rb.setObjectName("Muted")
         ql.addWidget(self.speed_rb, 0, 4); ql.addWidget(self.torque_rb, 1, 4)
@@ -909,6 +951,8 @@ class HandControlGUI(QWidget):
     def apply_speed_torque_defaults(self):
         self.api_manager.publish_speed(self.speed_slider.value())
         self.api_manager.publish_torque(self.torque_slider.value())
+        if not self.publish_timer.isActive():
+            self.publish_timer.start()
         self.log("info", f"Auto-sent speed {self.speed_slider.value()} / torque limit {self.torque_slider.value()} (both reset to 0 on power cycle; without them the hand does not move)")
 
     def _mk_setting_row(self, grid, row, name, init, fn):
@@ -930,8 +974,9 @@ class HandControlGUI(QWidget):
 
     def apply_tracked_pose(self, positions):
         """Tracking-page send: update sliders (without per-slider signals) and send immediately"""
-        if len(positions) != self.n_joints or self.step_timer is not None:
-            return                                   # the step test owns the hand while it runs
+        gp = getattr(self, "grasp_page", None)
+        if len(positions) != self.n_joints or self.step_timer is not None or (gp is not None and gp.active):
+            return                                   # a test or a grasp owns the hand while it runs
         for r, p in zip(self.rows, positions):
             r.set_value(p, emit=False)
         self.refresh_pose_line()
@@ -1295,6 +1340,7 @@ class HandControlGUI(QWidget):
         if self.cycle_timer and self.cycle_timer.isActive() or self.playback_timer and self.playback_timer.isActive():
             self.on_stop_clicked()
         self.program, self.program_kind, self.step_index = program, kind, 0
+        self.api_manager.publish_torque(min(TEST_TORQUE, self.torque_slider.value()))
         self.start_recording()
         self.btn_rec.setEnabled(False)
         self._lock_controls(True)
@@ -1319,6 +1365,7 @@ class HandControlGUI(QWidget):
         if self.step_timer is not None:
             self.step_timer.stop(); self.step_timer = None
         kind = self.program_kind
+        self.api_manager.publish_torque(self.torque_slider.value())
         self.btn_rec.setEnabled(True)
         self._lock_controls(False)
         if kind == "finger_test":
@@ -1361,6 +1408,14 @@ class HandControlGUI(QWidget):
             mc.setEnabled(not locked)
 
     # ---- grasp and hold ----
+    def _grasp_allowed(self) -> bool:
+        tp = getattr(self, "tracking_page", None)
+        if tp is not None and tp.chk_drive.isChecked():
+            QMessageBox.warning(self, "Tracking is driving the hand",
+                                "Untick \"Drive the robot hand\" on the Hand tracking page before grasping.")
+            return False
+        return self.step_timer is None
+
     def _grasp_started(self):
         if self.cycle_timer and self.cycle_timer.isActive() or self.playback_timer and self.playback_timer.isActive():
             self.on_stop_clicked()
@@ -1422,6 +1477,38 @@ class HandControlGUI(QWidget):
         if getattr(self, "hand3d", None) is not None:
             self.hand3d.set_target(self.current_pose())
 
+    def _stall_guard(self, pos: List[int]):
+        """If a joint has been pushing without moving (target unreachable: hard stop, blocked finger), stop pushing:
+        re-target it to where it is and warn. Runs on every displayed status (10 Hz)."""
+        tgt = self.api_manager.last_positions
+        if not tgt or not pos or len(pos) < len(tgt):
+            return
+        now = time.time()
+        hist = getattr(self, "_stall_hist", None)
+        if hist is None or len(hist) != len(tgt):
+            hist = self._stall_hist = [[] for _ in tgt]
+        jct = self.api_manager.joint_change_time
+        fix = []
+        for j, (a, g) in enumerate(zip(pos, tgt)):
+            cmd_age = now - (jct[j] if j < len(jct) else now)
+            h = hist[j]; h.append((now, int(a)))
+            while h and now - h[0][0] > STALL_S + 0.2:
+                h.pop(0)
+            win = [p for (t, p) in h if t >= now - STALL_S]
+            if (abs(a - g) > STALL_ERR and cmd_age >= STALL_S and len(h) >= 4 and now - h[0][0] >= STALL_S
+                    and max(win) - min(win) <= STALL_STILL):
+                fix.append(j)
+        if not fix:
+            return
+        new = list(tgt)
+        for j in fix:
+            new[j] = int(pos[j]); hist[j] = []
+            if pos[j] > tgt[j]:
+                self.api_manager.stall_cap[j] = int(pos[j])    # later commands may not push this joint closed again
+        self.apply_pose(new, "Stall protection")
+        self.log("warning", "Stall protection: " + ", ".join(f"{self.eval_names[j]} could not reach {tgt[j]}, held at {pos[j]}"
+                                                           for j in fix))
+
     def apply_pose(self, positions: List[int], label: str = None):
         if label is None:
             label = "Pose"
@@ -1464,6 +1551,12 @@ class HandControlGUI(QWidget):
         self.refresh_pose_line()
         self.log("info", "Sliders synced to the measured position" + f" {actual[:self.n_joints]}")
 
+    def hold_at_measured(self, why: str):
+        """Stop every motor from pushing: command each joint to where it is now."""
+        pos = (self.last_snapshot or {}).get("position")
+        if pos and len(pos) == self.n_joints and self.api_manager.api:
+            self.apply_pose([int(p) for p in pos], f"Hold at measured ({why})")
+
     def on_stop_clicked(self):
         stopped = False
         if self.cycle_timer and self.cycle_timer.isActive():
@@ -1476,6 +1569,8 @@ class HandControlGUI(QWidget):
         gp = getattr(self, "grasp_page", None)
         if gp is not None and gp.active:
             gp.abort(); stopped = True
+        if stopped:
+            self.hold_at_measured("Stop all")
         self.log("warning", "Cycle/replay stopped" if stopped else "Nothing is running")
 
     def on_cycle_clicked(self):
@@ -1548,6 +1643,8 @@ class HandControlGUI(QWidget):
         online = snap.get("online", False)
         if self.recorder.active:
             self._drain_samples()
+        if pos and online:
+            self._stall_guard(pos)
         lat = snap.get("latency_ms", -1)
 
         if self.api_manager.demo and online:
@@ -1664,6 +1761,11 @@ class HandControlGUI(QWidget):
             cur.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, 200); cur.removeSelectedText()
 
     def closeEvent(self, event):
+        gp = getattr(self, "grasp_page", None)
+        if self.step_timer is not None or (gp is not None and gp.active):
+            self.on_stop_clicked()                   # abort the test / grasp and hold at the measured pose
+        else:
+            self.hold_at_measured("closing")
         if self.recorder.active:
             self.stop_recording()                    # keep what was recorded
         for t in (self.cycle_timer, self.playback_timer, self.publish_timer, self.step_timer):
